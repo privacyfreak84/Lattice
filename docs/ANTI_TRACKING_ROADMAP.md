@@ -451,3 +451,217 @@ F3).
 - Contact recognition is correct under plus or minus 90 s of clock skew and across a rotation boundary.
 - `ContactRecognizer` handles 500 contacts at negligible per-sighting cost (**H**: under 50 microseconds).
 - Discovery latency still inside the Phase 1 budget.
+
+### 6.4 Phase 4 - Blind the envelope and fix the cell
+
+**Objective.** Remove sender, recipient, type, timestamp and hop information from everything a relay can
+read, and make every unit on the wire the same size (F8, F9, F10, F12, F15). This is the largest phase.
+
+**Deliverables.**
+
+1. **Cell format.** A fixed size `C` (D3; start from **H**: 1024 bytes, then fit to the size census).
+
+   ```text
+   Link-visible header (readable by the relaying node only, inside the Noise record)
+     mailboxTag    16 B   random-looking; per message and fragment (item 4)
+     expiryHour     3 B   absolute coarse expiry, hours since a fixed epoch (item 6)
+     hopBudget      1 B   randomized initial value; decremented per relay (Phase 5)
+     purgeCommit   16 B   H(preimage) for this cell (item 5)
+     purgeReveal   16 B   a preimage for some earlier cell, or random filler (item 5)
+   Recipient-only body (AEAD ciphertext)
+     sealed sender id, counter, type, sentAt, payload fragment, MAC
+   ```
+
+   The dedup key is `cellId = H(mailboxTag || expiryHour || purgeCommit || body)`, which excludes the
+   mutable `hopBudget` and `purgeReveal`. The old `id`, `senderId`, `recipientId`, `sentAt`, `ttl`, `hops`
+   and `group` fields no longer exist on the wire.
+2. **Fragmentation and the bulk lane.** A message larger than one cell is split into fragments, each its
+   own cell with its own tag. Image blobs are the hard case (D6): either blob chunks ride custody as cell
+   trains (strongest blinding, heaviest), or blobs move only over contact-link sessions addressed by a
+   random blob capability instead of the content hash, padded to cell multiples and rate-limited
+   (lighter, weaker, and the link peer sees the volume). Anonymous links never carry bulk.
+3. **Sealed sender and deniable authentication.** The sender identity and a MAC keyed from the pairwise
+   secret move inside the recipient-only body. Per-message Ed25519 signatures are removed; `PROFILE`
+   keeps its self-certifying signature. Relays can no longer verify authorship, and nothing proves
+   authorship to a third party.
+4. **Mailbox tags.**
+   - *Pairwise:* `tag = Trunc128(HMAC(K_tag(a->b), LE64(counter) || LE16(fragment)))`, with `K_tag`
+     derived by HKDF from the pair's shared secret and a direction label. The recipient keeps a sliding
+     window (**H**: 128 ahead) of expected tags per contact in a hash map; a match advances the window.
+     Loss beyond the window triggers an in-band resynchronisation.
+   - *Introduction:* a first message to someone with no shared secret uses a tag derived from the
+     recipient's public key and the day. This links introductions to one recipient within a day. That
+     leak is accepted; trial decryption stays off by default.
+   - *Groups (D4):* fan out one cell per member (best blinding, linear cost) for small groups; a shared
+     group tag derived from the group key and a counter for large ones (relays can group a group's traffic
+     but not learn its members). Recommendation: fan-out up to 8 members.
+5. **Purge commitments.** The sender derives a preimage `p` from the pair secret and counter and puts
+   `H(p)` in `purgeCommit`. After delivery the recipient puts `p` in the `purgeReveal` field of any
+   ordinary cell it sends next, typically the delivery receipt. A relay that holds a cell whose commitment
+   matches `H(revealed value)` drops it. There is no special purge cell type, so purging adds no
+   distinguishable traffic, and relays learn only that a cell was delivered.
+6. **Expiry and the convergence rule.** The old rule evicts by frame-global `(sentAt, id)`. With no
+   `sentAt` it becomes `(expiryHour, cellId)`, which is also identical on every node. Expiry classes are
+   fixed global constants (**H**: 1 h, 6 h, 24 h, 72 h), and receivers reject cells whose expiry is outside
+   the allowed window. Treat these constants as wire-critical, exactly as `rules/mesh.md` treats the TTL
+   constants today. An ADR must record the change and the parity test (`liveFingerprint`) must pass.
+7. **Abuse resistance.** Relays can no longer filter by sender, so the controls are structural:
+   per-link and per-session cell quotas; per-epoch intake caps on anonymous links; priority and reserved
+   capacity for cells that arrive over contact links; sender-chosen expiry bounded to the allowed window;
+   an optional adaptive hashcash-style stamp in the header, off until simulation shows it is needed.
+   This is an unsolved problem in anonymous flooding, so the flooding-adversary scenario in `MeshSim`
+   decides whether these controls are enough before Epoch Zero ships.
+8. **Profiles off the flood.** `PROFILE` travels only over contact links or as a sealed cell to a
+   recipient's mailbox. A public profile exists only in Open posture and is returned on request inside an
+   anonymous session. This closes F12.
+9. **Custody re-keying and migration.** `ForwardStore` is keyed by `cellId`; the content digest folds over
+   live `cellId`s. The database version bumps. At upgrade, other people's custody is dropped, pending
+   outgoing messages are re-sealed into new cells from the stored plaintext, and a scan-only
+   **legacy-listen** mode (no advertising, no connecting) shows a prompt when nearby devices still run the
+   old version.
+
+**Gate.**
+
+- K3: every record on a link has the same size.
+- A transcript scan finds no `senderId`, `recipientId`, `type` or timestamp in any link-visible field.
+- Custody convergence parity holds across a multi-node simulation and on three devices.
+- K5: in `MeshSim`, a single honest-but-curious relay's best guess at a cell's origin is within 5 points
+  of chance.
+- Storage overhead from padding is measured and inside the budget.
+- Delivery ratio within 2 points of the baseline; flooding-adversary scenario survives.
+- Parser fuzzing; no inbound handler throws.
+
+### 6.5 Phase 5 - Shaping, mixing and the footprint
+
+**Objective.** Make every node's observable behaviour identical in shape and decouple when a cell is
+created from when and where it appears (G4, G5). Runs inside the new protocol, negotiated in the Noise
+handshake payload so it needs no further on-air break.
+
+**Deliverables.**
+
+1. **`FootprintProfile` v1.** One immutable, versioned object that defines: cell size, record size,
+   handshake lengths, session quantum, session duration distribution, inter-session jitter distribution,
+   advert schedule distribution, relay hold distribution. It is not user-configurable. Any change ships as
+   a new profile version negotiated inside the encrypted handshake. A node whose footprint deviates is
+   fingerprintable, so the profile is the single source of truth and a parity test enforces it.
+2. **Session shaping.** Every session carries exactly `Q` cells in each direction (**H**: 32 at 1 KB) and
+   lasts a drawn duration (**H**: 4-8 s), padded to completion, whatever the store holds. Anything beyond
+   `Q` waits for the next session, which a delay-tolerant network can afford. Anti-entropy digest messages
+   are quantised to fixed sizes so their length does not reveal the store.
+3. **Hold, shuffle and delay (the mix).** A relay holds a first-seen cell for a random delay (**H**:
+   shifted exponential, mean 30 s, since contact schedules dominate anyway), and the offered set is
+   shuffled at every session. Originated cells wait in the outbox for an extra bounded random delay
+   (**H**: exponential, mean 20 s, cap 120 s), and the UI shows "sending". A "send immediately" option is
+   deliberately absent because it would be a fingerprint.
+4. **Hop budget blinding.** The initial `hopBudget` is drawn from a distribution (**H**: 6-10), and near
+   the end of the budget a relay forwards with probability 1/2. `MeshSim` quantifies the effect on radius
+   and delivery.
+5. **Link-level cover.** Padding records fill every session to `Q`. Decoy sessions (anonymous sessions
+   carrying only padding) are initiated on a budget (**H**: at most 4 per hour Active, 1 per hour Idle)
+   to create ghost edges in an observer's contact graph. This defends A1-A3 cheaply because nothing is
+   stored.
+6. **Store-level cover (staged, off by default).** Drop cells that are ordinary cells with a tag nobody
+   matches. They defend against A4 but occupy custody until expiry, and they must use the same expiry
+   distribution as real cells or they stand out. The decision (D10) is made on simulation results: ship
+   only if the origin-inference improvement justifies the storage cost.
+7. **Degrade by silence.** `PowerMonitor` selects a participation level: Full, Reduced (lower Beacon
+   probability, fewer sessions) or Silent. No level changes the shape of what is sent.
+8. **Timing hygiene.** Receipts, reactions and group updates are coalesced and sent with the next
+   originated cells instead of immediately. The typing cue is removed from the mesh by default (single
+   hop and now encrypted, but a live-conversation timing signal).
+
+**Gate.**
+
+- A footprint-parity property test: for the node states idle, busy, low battery and fresh install, the
+  distributions of every observable feature are statistically indistinguishable (**H**: a trained
+  classifier does no better than 55%).
+- K4: a classifier cannot tell an empty-store session from a busy one.
+- K6: multi-site flood tracing in `MeshSim` is measurably worse for the adversary than with Phase 4 alone.
+- K7 and K8 inside budget.
+
+### 6.6 Phase 6 - Roles: guards, entry discipline, exit rule
+
+**Objective.** Bound who ever sees a node originate a message (G5) and fix the rules for any future
+boundary with the outside world.
+
+**Deliverables.**
+
+1. **Entry discipline (`OriginationPolicy`).** Originated cells are handed only to contact links or to
+   guards. If neither is present the cell waits in the outbox until a deadline (**H**: 6 hours), then falls
+   back to anonymous links with extra delay and link cover. Latency is the cost; the mesh already
+   tolerates it.
+2. **Guard set.** Each node keeps a small sticky set of guards (**H**: 2-3) chosen from authenticated
+   contacts by stability (frequent presence) and rotated slowly (**H**: weeks). A guard is a contact, so a
+   Sybil cannot become one without social compromise. A guard sees that a contact originates traffic, but
+   with constant-shape sessions and padding it learns neither when nor how much.
+3. **Providers (design note, then build if the simulation supports it).** The Loopix "provider" maps to a
+   guard acting as preferred custodian for a node's inbound cells. It adds no new secret: the guard
+   cannot read tags it does not hold the key for.
+4. **Exit rule.** No role may hold plaintext destination knowledge. A gateway to the internet or a carrier
+   would see exactly that, so none is added without its own threat model and an ADR. The parked SMS
+   transport is such an exit and must be labelled non-anonymous if it returns.
+5. **Epoch role rotation** (from Phase 1) is wired to relay duty: relaying capacity rotates across
+   ordinary phones, which is the phone-only form of "relay nodes that keep changing".
+
+**Gate.** In `MeshSim` with a colluding fraction of nodes (**H**: 10%, 20%), origin identification success
+with guards is below the no-guard baseline by a margin set after Phase 5; guard failure falls back within
+the deadline; no new on-air identifier is introduced.
+
+**Honest limit.** Guards help against malicious participants, not against a passive scanner who hears the
+radio anyway. They also assume contacts are stationary enough to be present, which holds for a household
+or office and fails for strangers on a street.
+
+### 6.7 Phase 7 - Cryptographic hardening
+
+**Objective.** Forward secrecy, post-compromise security and deniability (G7, F14).
+
+**Deliverables.**
+
+1. **Pairwise sessions.** Asynchronous key agreement with prekeys exchanged at pairing and refreshed
+   through sealed cells, followed by a Double Ratchet. Mailbox tags derive from the chain keys. Epoch Zero
+   ships static-secret tags and MACs (no forward secrecy); the ratchet arrives as a protocol minor
+   negotiated inside the handshake. Tag derivation is invisible on the air, so this needs no new break.
+2. **Groups.** Sender keys with rotation on membership change, designed for delay tolerance (a design
+   note precedes code).
+3. **Encrypt the leftovers.** Receipts, reactions and group updates move inside the ratchet.
+4. **Rendezvous key rotation.** `K_rdv` rotates with the ratchet, on block and on suspected compromise.
+5. **Device loss and recovery story**, written down and tested.
+
+**Gate.** Conformance to the published specifications' test vectors where they exist; an external review of
+the construction before release (P9); the old static-key path is removed or clearly capability-gated.
+
+### 6.8 Phase 8 - Operator surface
+
+UI comes last. Nothing here begins before the mechanism it exposes has passed its gate.
+
+1. Posture control (Closed/Open) with plain-language consequences.
+2. A Quiet/Silent control and a visible participation indicator.
+3. "Sending" semantics for delayed origination; no fake instant delivery claims.
+4. Per-contact rendezvous reset and panic wipe.
+5. A diagnostics panel showing exposure counters (adverts per hour, sessions per hour) so the user can
+   see what the device is doing.
+6. A user-facing "what Lattice can and cannot hide" page derived from section 2.
+
+### 6.9 Phase 9 - Evaluation and release gating
+
+1. **Adversary lab.** Reproduce A1-A3 on real hardware: a BLE sniffer that follows connections (an
+   nRF52840 dongle with the vendor sniffer, or equivalent) and a monitor-mode Wi-Fi capture. Success
+   means ciphertext only and no stable identifier.
+2. **CI regressions.** Ratchet tests (K1-K3) run on every push; `MeshSim` scenarios run nightly.
+3. **External review** of the handshake, tag and ratchet constructions before Epoch Zero ships.
+4. **Soak.** A 72-hour multi-device run with the battery, convergence and delivery KPIs recorded.
+5. **Epoch Zero release checklist** (section 7).
+
+### 6.10 Research and deferred tracks
+
+| Track | Subject | Entry criteria | Stop condition |
+| --- | --- | --- | --- |
+| R1 | Layered routing over stable relays | Phase 5 complete; simulation shows flooding with mixing still leaks origin beyond chance plus 15 points at 10% colluding nodes; field data shows a stable always-on relay population | Delivery P95 above 24 hours at typical density |
+| R2 | Wi-Fi Aware emission audit | Baseline shows standing Wi-Fi Aware presence frames outside discovery windows | None found, or no control available |
+| R3 | Companion radio hardware | A credible A5 threat for the target users; a chipset exposing synthesizer control (the published obfuscation work used the TI CC2640); a way to build and ship it. Out of scope as of 2026-12-14 | Not pursued without all three |
+| R4 | SMS re-entry | Section 1.2 conditions | Any condition unmet |
+
+**R1 sketch, so the work is not lost.** A Sphinx-style fixed-size packet with a three-hop path chosen from
+signed relay descriptors exchanged along the contact graph, per-hop random delays, custody between hops
+(delay tolerant), guards as the first hop, and loop cover. It only makes sense with a stable relay
+population. On a purely mobile mesh the paths would not exist when needed.
