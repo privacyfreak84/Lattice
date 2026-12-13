@@ -164,3 +164,90 @@ a tracking oracle); end-to-end encrypted content; identity independent of any ra
 (`BlePresenceTracker`); signature and verbatim-forwarding discipline (`signed`/`sig` pass through relays
 byte for byte); the convergent custody rule; injectable jitter and fakes that make `MeshRouter` testable
 off-device.
+
+## 4. Design doctrine
+
+These are the rules every phase is checked against. A change that violates one needs an ADR first.
+
+| ID | Principle |
+| --- | --- |
+| P1 | No identity is ever sent in clear on the air, and none is sent at all before an encrypted channel exists. |
+| P2 | Every on-air identifier rotates each epoch and cannot be linked to the previous epoch's. Rotation covers all fields together (token, cue, PSM, counters). No field may be monotonic or slow-changing. |
+| P3 | Relays see only what forwarding needs: a dedup key, a coarse expiry, a hop budget, a purge commitment. Sender, recipient, type and time live in the recipient-only layer. |
+| P4 | Flooding stays the distribution primitive, store-and-forward custody stays, and the convergence rule stays (every bound is an identical global constant on every node). |
+| P5 | One footprint. A single versioned `FootprintProfile` defines every externally visible size and cadence. Nothing user-tunable may change shape; low battery, load and idleness change participation, never shape. |
+| P6 | Spend cost where the threat is. Link-level cover (cheap, defends A1-A3) before store-level cover (expensive, defends A4). |
+| P7 | Prefer silence to shape-shifting. A node that cannot afford the footprint goes quiet. |
+| P8 | Identity-free peers. The engine works on link sessions. An authenticated `nodeId` is an optional attribute a session earns through its handshake. |
+| P9 | Vetted primitives only. Compose standard constructions; do not invent. Every construction has published test vectors and an external review before release. |
+| P10 | Treat all input as hostile and never throw out of an inbound handler (existing mesh invariant); parsers fail closed. |
+| P11 | One wire break. All wire-affecting work stays behind a gate until Epoch Zero (section 7). |
+
+## 5. Target architecture
+
+### 5.1 Layers
+
+```text
+L8  End-to-end     ratchet sessions, sealed sender, deniable MAC                   Phase 7
+L7  Roles          entry discipline, guards, per-epoch roles, exit rule            Phase 6
+L6  Shaping        FootprintProfile, session quantum, hold + shuffle, link cover   Phase 5
+L5  Distribution   flood + DTN custody keyed by cell id, purge commitments         Phase 4
+L4  Cells          fixed-size cells, blinded mailbox tags, fragmentation           Phase 4
+L3  Link           Noise NN (anonymous) and IK (contact), fixed-size records       Phase 2
+L2  Discovery      rolling rendezvous tokens, salted cue, constant-shape adverts   Phase 3
+L1  Exposure       advert schedule, TX power, Beacon/Seeker role per epoch         Phase 1
+L0  Radio          BLE advert + L2CAP, Wi-Fi Aware discovery + NDP   (OS owns MAC, IP, PHY)
+```
+
+L0 is not ours. Android picks the radio addresses, the NDP link-local address and the physical-layer
+behaviour. Our job is to make sure nothing above L0 gives an observer what L0 hides.
+
+### 5.2 How the requested concepts map onto Lattice
+
+Some concepts transfer directly, some transfer in a reduced form, and two do not apply to a local mesh.
+
+| Concept | Meaning here | Verdict | Phase |
+| --- | --- | --- | --- |
+| Cryptographic identity addressing | `nodeId` stays the identity and never goes on the air. Addressing uses blinded mailbox tags and rolling rendezvous tokens | Adopt | 3, 4 |
+| Delay-tolerant networking | Already built (custody, digest/pull). Re-key custody on cell ids; keep the convergence rule | Preserve | 4 |
+| Store-and-forward | Same. Add purge commitments so delivery can clear custody without revealing parties | Preserve + extend | 4 |
+| MAC randomization | OS-owned on both radios. Our job is to keep identity above the MAC unlinkable and make rotation useful | Adopt (above L0) | 1, 3 |
+| Ephemeral local IPs / IP masking | The NDP is a link-local IPv6 link on an ephemeral data path. No routable address exists, so there is nothing to mask. Verify the OS behaviour in the Phase 0 baseline | Not applicable | 0 (verify) |
+| Burst transmission | Bursty advert schedule; fixed-shape sessions | Adopt | 1, 5 |
+| Crowd blending and matching footprints | One versioned `FootprintProfile`; all nodes look alike (G4) | Adopt | 5 |
+| Traffic shaping | Session quantum, hold-and-shuffle, randomized timing | Adopt | 5 |
+| Cover and artificial traffic | Link-level padding and decoy sessions first; store-level drop cells only if simulation shows net benefit | Adopt, staged | 5 |
+| Decoy and changing relay nodes | Per-epoch role rotation across ordinary phones. Fixed decoy hardware is out of scope (Track R3) | Adopt (phone-only form) | 1, 5 |
+| Mixnets (Loopix, Sphinx) | Keep what survives a mobile delay-tolerant mesh: fixed-size cells, batching with shuffle and delay, link-level cover, providers as guards. Defer source-routed paths, directory authorities and end-to-end Poisson loops | Adopt in part | 5, 6 |
+| Layered routing | Onion-style source routing needs stable, known relays. Gated research track with measurable entry criteria | Research | R1 |
+| Guard / entry-node exposure | Origination discipline and a small sticky guard set drawn from contacts | Adopt | 6 |
+| Exit-node visibility | No exit role exists (no internet or carrier gateway). Rule: none may be added without its own threat model. The parked SMS transport is an exit | Rule | 6 |
+
+### 5.3 Life of one message in the target design
+
+1. **Compose.** The sender seals the content under the pairwise session and puts the sender identity and a
+   deniable MAC inside the recipient-only layer (Phase 4, 7).
+2. **Cellify.** The result is padded or fragmented into fixed-size cells. Each cell's header carries a
+   blinded mailbox tag, a coarse expiry bucket, a purge commitment and a randomized hop budget.
+   Nothing else is visible to a relay.
+3. **Originate.** The cell is held in an outbox for a random delay, then handed only to a contact link or
+   a guard (Phase 6). If none is available it waits, since the network is delay tolerant.
+4. **Session.** At the next link session the cell travels inside a fixed-quantum, Noise-encrypted,
+   fixed-record-size session, mixed in random order with carried cells and padding (Phase 2, 5).
+5. **Relay.** Each node dedups by cell hash, holds the cell for a random delay, and re-offers it at later
+   sessions until the expiry bucket or hop budget ends it (Phase 5).
+6. **Arrive.** The recipient matches the tag against its precomputed window, decrypts, and verifies the MAC.
+7. **Purge.** The recipient releases the purge preimage; relays holding a cell with the matching commitment
+   drop it. Relays learn "this cell was delivered", nothing about who.
+8. **Observe.** A passive observer sees constant-shape adverts with rotating tokens and constant-shape
+   encrypted sessions. A relay sees random-looking tags and opaque cells.
+
+### 5.4 What each adversary sees: today versus target
+
+| Adversary | Today | Target |
+| --- | --- | --- |
+| A1 casual scanner | Stable `nodeId` in every advert; recognizes a person on sight | A random-looking token that changes each epoch; no identity |
+| A2 multi-site observer | Follows one `nodeId` across places and days | Cannot link epochs; sees a "Lattice phone" marker only (F4) |
+| A3 link sniffer | Reads `HELLO`, `senderId`, `recipientId`, group rosters, profiles | Ciphertext of constant-size records; probing yields nothing without a contact key |
+| A4 malicious relays | Sees every sender, recipient, timestamp, hop count | Sees opaque cells with random tags; origin hidden among carried cells; guards bound exposure |
+| A5 RF forensics | Re-identifies the radio | Same, but the fingerprint no longer reveals anything about Lattice; exposure time reduced |
