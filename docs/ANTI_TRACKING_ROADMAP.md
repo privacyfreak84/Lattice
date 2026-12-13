@@ -251,3 +251,203 @@ Some concepts transfer directly, some transfer in a reduced form, and two do not
 | A3 link sniffer | Reads `HELLO`, `senderId`, `recipientId`, group rosters, profiles | Ciphertext of constant-size records; probing yields nothing without a contact key |
 | A4 malicious relays | Sees every sender, recipient, timestamp, hop count | Sees opaque cells with random tags; origin hidden among carried cells; guards bound exposure |
 | A5 RF forensics | Re-identifies the radio | Same, but the fingerprint no longer reveals anything about Lattice; exposure time reduced |
+
+## 6. Phases
+
+Phase summary. "Additive" lands on `main` and ships normally. "Gated" lands on `main` behind a build flag
+that stays off in release until Epoch Zero (section 7).
+
+| Phase | Name | Class | Effort | Depends on | Closes |
+| --- | --- | --- | --- | --- | --- |
+| 0 | Instrument before changing anything | Additive | M | none | measurement for all |
+| 1 | Quiet the emitter | Additive | M | 0 | F5, F11 (part) |
+| 2 | Confidential, identity-hiding links | Gated (2A additive) | L | 0 | F6, F7, F13 |
+| 3 | Rotating discovery | Gated | M-L | 2A | F1, F2, F3 |
+| 4 | Blind the envelope, fix the cell | Gated | XL | 2, 3 | F8, F9, F10, F12, F15 |
+| 5 | Shaping, mixing and the footprint | Additive in the new protocol | L | 4 | F9-F11, F14 (part) |
+| 6 | Roles: guards, entry, exit rule | Additive | M-L | 4, 5 | entry exposure (G5) |
+| 7 | Cryptographic hardening | Additive in the new protocol | L-XL | 4 | F14, G7 |
+| 8 | Operator surface | Additive | M | 3-7 | usability |
+| 9 | Evaluation and release gating | Process | M | all | verification |
+| R1-R4 | Research and deferred tracks | Gated by criteria | n/a | see section 6.10 | n/a |
+
+### 6.0 Phase 0 - Instrument before changing anything
+
+**Objective.** Know exactly what an observer sees today and what each later phase costs. Without this,
+no later phase can be called done.
+
+**Deliverables.**
+
+1. **ADR 016** in `.agents/memory/decisions.md`: the pivot, the threat model scope, the single coordinated
+   break, and SMS parked (written alongside this document).
+2. **`ObserverTap`** (debug source set only): logs every sighting the device's own scanner makes: raw BLE
+   service data, address, RSSI and timestamp; raw Wi-Fi Aware discovery payloads. Exported through the
+   existing debug bridge (`.agents/context/debug-bridge.md`). It is the in-repo stand-in for an attacker's
+   scanner and is never compiled into release.
+3. **`scripts/privacy/linkability.py`**: consumes `ObserverTap` CSVs and reports, per device, how many
+   addresses were used, which byte positions stay constant across address changes, per-byte entropy,
+   rotation intervals, and whether any field changes out of step with the address.
+4. **Ratchet tests** (`PrivacyInvariantTest`): JVM tests that encode adverts across simulated epochs and
+   assert leak counters are no worse than the recorded baseline (for F1: the `nodeId` appears in 100% of
+   adverts). A phase lowers the baseline to zero in the same commit that fixes the leak. A regression
+   fails CI.
+5. **`MeshSim`**: a JVM simulation harness in the test source set that reuses the pure-Kotlin `MeshRouter`
+   and the `FakeLoopTransport` pattern. It models N nodes with mobility, contact windows, store capacity
+   and a set of passive observer sites, and emits the metrics in section 9 (origin inference, flood
+   tracing, delivery ratio, latency, storage). It keeps `MeshRouter` Android-free as `rules/mesh.md`
+   requires.
+6. **Power baseline**: a fixed scenario (screen off, mesh on, 8 hours; plus an interactive hour) measured
+   with `dumpsys batterystats` on the maintainer's phones. This sets the battery budget (K7).
+7. **Size census**: a debug counter recording the distribution of `WireEnvelope` sizes by type over a week
+   of real use. It decides the cell size (D3).
+8. **OS behaviour notes**, recorded from the baseline: does restarting the advertising set change the
+   radio address; how often does the address rotate; does the L2CAP PSM persist across rotations; do
+   scans emit scan requests; what does the NDP interface address do. These settle assumptions the later
+   phases rely on.
+
+**Gate.** Baselines for K1, K2, K3 and K7 are recorded in the repo. The ratchet tests are green and
+encode today's leaks. `MeshSim` reproduces known behaviour (delivery over the 8-hop flood) closely enough
+to trust relative comparisons.
+
+### 6.1 Phase 1 - Quiet the emitter
+
+**Objective.** Cut how often and how far the phone transmits, without touching the wire. This does not fix
+identity leakage; it reduces exposure time, RF-fingerprint samples and the number of places a person is
+captured.
+
+**Deliverables.**
+
+1. **`AdvertSchedule`** (pure Kotlin, injectable clock and random source). Replaces the always-on
+   one-second advert. Each epoch a node draws a role: **Beacon** (advertises in bursts) or **Seeker**
+   (does not advertise; scans and connects out). Two nodes meet if at least one is a Beacon, so
+   P(meet) = 1 - (1 - p)^2 for Beacon probability p (**H**: p = 0.5, giving 75% per epoch; tune against
+   discovery latency). Burst shape (**H**): about 4 adverts 100-300 ms apart, then a randomized gap
+   (**H**: 8-20 s Active, 20-90 s Idle). Seeker epochs still emit scan and connection traffic, so the role
+   cuts advert count, not total emission; the baseline measures the difference.
+2. **TX power policy.** Lowest tier that meets a measured range target when Idle; medium only when the user
+   is interacting. The range target is set from field measurements (**H**: reliable discovery across a
+   room, not across a street).
+3. **Randomized timing.** Advert intervals and scan cadence are drawn from distributions instead of a
+   fixed period, so there is no clock-like signature.
+4. **Send-order hygiene.** The order cells are offered in a sync session is shuffled (today it follows
+   store order, which leaks creation order). The relay jitter window becomes configurable and widens
+   (**H**: 150 ms to an exponential with a 1-2 s mean).
+5. **PSM rotation**, only if the baseline shows the L2CAP PSM persists across address rotations: reopen
+   the server socket each epoch.
+6. **Verification** with `ObserverTap` and `linkability.py` before and after.
+
+**Gate.**
+
+- Idle adverts per hour reduced by at least 60% (**H**) against the Phase 0 baseline.
+- Discovery latency between two devices within budget (**H**: P95 at most 90 s Active, 10 min Idle).
+- No battery regression; expected improvement.
+- `MeshSim` delivery ratio within 2 percentage points of baseline.
+- A three-device field test with one device always Seeker still converges.
+
+**Risks.** Discovery latency and the Seeker/Seeker dead epoch; Android advertising-set quirks (the existing
+stop-then-restart behaviour in `BleAdvertiser` must be respected); interaction with `BluetoothAudioMonitor`
+and `ScanDemandPolicy`.
+
+### 6.2 Phase 2 - Confidential, identity-hiding links
+
+**Objective.** Make every link confidential and keep identity off it (F6, F7), and remove the structural
+dependency on `nodeId` as the peer key (F13).
+
+**2A. Identity-free peers (behaviour-preserving, lands on `main`).**
+
+1. Introduce `LinkSession` (random 64-bit link id, lifetime = one connection) and `PeerRef`
+   (`Anonymous(linkId)` or `Authenticated(nodeId, linkId)`).
+2. Make `MeshTransport.neighbors` and related surfaces expose `PeerRef`, still always authenticated
+   today.
+3. Migrate the per-peer trackers one commit each: `BlePresenceTracker`, `ConnectBackoffPolicy`,
+   `PromotionPolicy`, the Wi-Fi Aware rotation and backoff keys, `BulkWantTracker`, `DigestTracker`,
+   `ForwardSync`. Each commit keeps the suite green; after any `MeshTransport` interface change run
+   `:app:testDebugUnitTest` (rules/mesh.md).
+
+**2B. Noise links (gated).**
+
+1. **Handshakes.** Two modes over the transport-neutral `LinkSocket`:
+   - **NN, anonymous relay link.** Ephemeral keys only; no identity on either side. Carries cells and
+     digests only, never profiles. MITM-able in principle, which is acceptable because everything it
+     carries is already end-to-end sealed.
+   - **IK, contact link.** The initiator knows the responder's static key from its contact book, so the
+     first message is encrypted to it. The initiator's static key is revealed only to the intended
+     responder, and a prober without the responder's key cannot complete the handshake, which defeats
+     active probing for identity.
+2. **Suite (D2).** `Noise_NN_25519_ChaChaPoly_SHA256` and `Noise_IK_25519_ChaChaPoly_SHA256`. Library
+   choice is an open decision (D8): it must satisfy F-Droid's reproducible build rules, no native code on
+   the APK path, and the existing de-Tink wire layout.
+3. **Equal-shape handshakes.** Payloads are padded so NN and IK messages have identical lengths; the
+   handshake payload (protocol version, capabilities, store digest) travels inside the encryption.
+4. **Record layer.** Every record on the link is a fixed size with encrypted type and length. Padding
+   records are indistinguishable from data records. `LinkFraming` keeps its role; `LinkHandshake`'s
+   plaintext `HELLO` is retired.
+5. **Posture rules.** A node in the default Closed posture accepts IK only from known contacts and NN
+   anonymous relay sessions under quota; it never reveals a static key to a non-contact.
+6. **Abuse limits.** Handshake rate caps per transport and per epoch, a ceiling on concurrent
+   unauthenticated sessions, and cheap early rejection (IK message 1 costs the attacker a DH too, but it
+   costs the responder one, so the cap matters).
+7. The app-wide Wi-Fi Aware PMK stays only because the OS requires one; documentation states it is not a
+   security boundary.
+
+**Gate.**
+
+- Official Noise test vectors for both patterns pass in JVM tests.
+- A loopback transcript test shows zero occurrences of the `nodeId` bytes in any captured transcript and
+  near-8-bits-per-byte entropy (K2).
+- Parser fuzzing; no inbound path throws.
+- A BLE sniffer run (Phase 9 tooling) follows a connection and sees only ciphertext.
+- Handshake CPU and connect-latency cost measured on device and inside budget (**H**: added P95 connect
+  latency under 300 ms).
+
+**Compatibility.** Removing `HELLO` is breaking. 2B is flag-gated; the flag flips at Epoch Zero.
+
+### 6.3 Phase 3 - Rotating discovery
+
+**Objective.** Make adverts and discovery frames unlinkable across epochs and carry no identity (F1, F2,
+F3).
+
+**Deliverables.**
+
+1. **Epochs.** Epoch index `e = floor(unixTime / E)`, with `E = 15 min` (D1, aligned with typical radio
+   address rotation). Each node jitters its rotation instant around the shared boundary (**H**: plus or
+   minus 60 s) so devices do not all rotate together; receivers accept epochs `e-1`, `e`, `e+1`, which also
+   absorbs clock skew.
+2. **Rolling rendezvous token (RRT).**
+   `RRT_e = Trunc128(HMAC-SHA256(K_rdv, "lattice/rrt/v1" || LE64(e)))`, where `K_rdv` is a per-node secret
+   handed to each contact at pairing. To anyone without `K_rdv` the token is indistinguishable from random.
+   Contacts precompute the expected tokens for `e-1..e+1` into a hash set once per epoch, so recognizing a
+   sighting is one lookup.
+3. **Advert layout.** Still 23 bytes, now constant in shape:
+
+   ```text
+   byte 0       capabilities (constant; real capabilities are negotiated inside the link)
+   bytes 1..16  RRT
+   bytes 17..20 salted cue = Trunc32(HMAC-SHA256(salt_e, digestVersion)), salt_e public per epoch
+   bytes 21..22 L2CAP PSM, reopened each epoch
+   ```
+
+   The salted cue keeps the "do our stores differ?" optimisation but cannot be tracked across epochs.
+   Residual risk: two devices with equal stores show equal cues in an epoch, which hints they recently
+   synced. D5 compares keeping the cue against dropping it and paying the extra connects; the Phase 3
+   experiment measures the power delta.
+4. **Wi-Fi Aware.** The publish and cue payloads become the same binary `RRT || cue`. The service name
+   remains a visible marker (F4).
+5. **`ContactRecognizer`** (pure Kotlin): `match(token, now)` plus the per-epoch table. Sized for a few
+   hundred contacts; a test benchmarks it at 500.
+6. **Pairing.** `K_rdv` is exchanged during the existing QR and safety-number flow and inside the first IK
+   session for contacts added later. Trade-off, stated plainly: a single token per epoch lets every
+   contact (and anyone who steals one contact's `K_rdv`) track that node. Per-contact tokens do not fit in
+   a 23-byte advert. Mitigation: rotate `K_rdv` on block or suspected compromise and re-share it to the
+   remaining contacts (Phase 7 ties this to the ratchet).
+7. **Posture data model.** `Closed` (default: only contacts can recognize the node; anonymous NN relaying
+   still works) and `Open` (also accepts introductions and may reveal a profile on request inside an
+   anonymous session). No UI yet; a debug toggle only.
+
+**Gate.**
+
+- K1: across at least three epochs on real radios, `linkability.py` finds no byte position that is stable
+  or correlated across rotation; the JVM ratchet test drops the F1 and F3 counters to zero.
+- Contact recognition is correct under plus or minus 90 s of clock skew and across a rotation boundary.
+- `ContactRecognizer` handles 500 contacts at negligible per-sighting cost (**H**: under 50 microseconds).
+- Discovery latency still inside the Phase 1 budget.
