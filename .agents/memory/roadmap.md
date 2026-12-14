@@ -4,6 +4,24 @@ What's deliberately deferred, and what has since shipped. Update this as scope l
 notes below moved from "deferred" to "implemented" — that evolution is why this is memory, not a static
 doc). **Don't start a deferred item without explicit direction.**
 
+## Active program: anti-tracking (VEIL)
+
+The current priority (ADR 016): resist physical tracking and metadata analysis. The full plan, threat
+model, audit, KPIs and open decisions are in **`docs/ANTI_TRACKING_ROADMAP.md`** — read it before touching
+discovery adverts, the link handshake, the wire envelopes, relay timing, or custody keying. In order:
+Phase 0 instruments (observer tap, ratchet tests, simulator, power baseline); Phase 1 quiet emitter
+(additive); Phases 2-4 Noise links, rotating discovery and blinded fixed-size cells, shipped together as
+one coordinated wire break ("Epoch Zero") behind flags; Phases 5-7 shaping, guards and ratchet as protocol
+minors afterwards. Status: planned, nothing implemented. Explicit direction to start is given by this
+program; items inside it are not "deferred".
+
+## Parked
+
+- **SMS bootstrapping (batch 5)** — parked 2026-12-14 because it stalled the project. Built through
+  `98b2dae` (explicit-accept gate, requests screen, nav wiring). Open: the requests screen was observed
+  empty on a real device; root cause unconfirmed (debug logging is in). Re-entry conditions:
+  `docs/ANTI_TRACKING_ROADMAP.md` section 1.2. Design notes: `context/sms-transport.md`.
+
 ## Already shipped (was deferred)
 
 - **The Bluetooth LE plane is implemented** (`mesh/bluetooth/`) and runs *simultaneously* with Wi-Fi Aware
@@ -34,9 +52,12 @@ doc). **Don't start a deferred item without explicit direction.**
   interactive frames from bulk. DMs stay on L2CAP. See knit/knit-next#13.
 - **True DM routing** — DMs still flood; only the addressed recipient delivers/acks. Store-and-forward now
   *carries* undelivered DMs (`context/store-and-forward.md`), but there is still no routing table.
+  Owned by the anti-tracking program: blinded flooding comes first (a routing table would be a tracking
+  oracle); layered routing is the gated research track R1.
 - **Group key-gap retransmit** — the group analogue of the DM `flushPendingFor`: a group message already
   floods to the members whose keys are known, so reaching a member whose key arrives *later* needs a fresh
   re-seal, not custody.
 - **E2E hardening** — forward secrecy / a ratchet (static keys only), **encrypting** reactions/receipts
   (they are signed now but still flood as cleartext metadata), and encrypting the broadcast room. See
   `context/e2e-encryption.md`.
+  Owned by the anti-tracking program, Phase 7 (and sealed sender in Phase 4).
