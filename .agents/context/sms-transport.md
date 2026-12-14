@@ -1,5 +1,11 @@
 # SMS/MMS carrier transport — design notes and open questions
 
+> **Status: parked (2026-12-14).** Batch 5 (explicit-accept gate, `SmsBootstrap`, `SmsRequestsViewModel`,
+> `SmsRequestsScreen`, nav wiring, v2 to v3 migration) is built through `98b2dae`; sections below that say
+> "not yet built" are stale. Open defect: the requests screen was observed empty on a real device after
+> first contact (receive-chain debug logging is in; root cause unconfirmed). The active priority is the
+> anti-tracking program (`docs/ANTI_TRACKING_ROADMAP.md`). Re-entry conditions: section 1.2 there.
+
 Working notes for the SMS/MMS transport, built in small batches. Read this before touching anything
 under `mesh/sms/` (once it exists) or `data/peer/PeerEntity.kt`'s `phoneNumber` field.
 
