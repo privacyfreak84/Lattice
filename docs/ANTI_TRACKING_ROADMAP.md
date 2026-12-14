@@ -665,3 +665,199 @@ UI comes last. Nothing here begins before the mechanism it exposes has passed it
 signed relay descriptors exchanged along the contact graph, per-hop random delays, custody between hops
 (delay tolerant), guards as the first hop, and loop cover. It only makes sense with a stable relay
 population. On a purely mobile mesh the paths would not exist when needed.
+
+## 7. Epoch Zero: the single coordinated break
+
+Phases 2B, 3 and 4 change bytes on the air (discovery markers, handshake, cell format). Shipping them one
+at a time would partition the user base three times and leak identity throughout the transition. They ship
+once, together, as **Epoch Zero**, following the coordinated-break procedure in `docs/WIRE_COMPAT.md`.
+
+**What breaks, all in one release.**
+
+- Wi-Fi Aware `SERVICE_NAME` and BLE `SERVICE_UUID` bump in lockstep.
+- The database version bumps (new custody keying, tag windows, contact `K_rdv`).
+- `HELLO` is replaced by the Noise handshakes; the wire envelopes are replaced by cells.
+
+**Mechanics.**
+
+1. Phases 2B, 3 and 4 land on `main` behind build flags that default off in release (`VEIL_LINK`,
+   `VEIL_DISCOVERY`, `VEIL_CELLS`), so every commit stays small and `main` stays shippable. Debug builds
+   run them on for field tests. The flags are removed in the release commit.
+2. The release commit flips the flags, bumps both discovery markers and the database version, and enables
+   legacy-listen.
+3. Everything additive (Phases 0, 1, 2A) ships earlier on the normal cadence and needs no break.
+4. Phases 5-7 ship after Epoch Zero as protocol minors, negotiated inside the encrypted handshake.
+
+**Why not dual-stack.** Advertising the old identity-bearing format alongside the new one defeats the
+purpose for exactly the users who most need protection. Old versions simply stop seeing new ones; the
+scan-only legacy-listen prompt tells new-version users that old-version neighbours exist.
+
+**Rollback.** A break cannot be undone without another break, so there is no rollback; there is a
+hotfix path within the new protocol (additive changes and flag-controlled parameters). That is why Phase 9
+(review, soak, adversary lab) gates the release.
+
+**Release checklist.**
+
+1. All Phase 2B, 3 and 4 gates pass and are recorded.
+2. K1-K3 and K9 are green in CI; K10 verified on devices.
+3. Battery and storage inside budget (K7).
+4. External review of the handshake, tag and purge constructions completed (P9).
+5. Flooding-adversary scenario survives in `MeshSim`.
+6. 72-hour soak on at least three devices converges and stays inside budget.
+7. F-Droid reproducible build verified with the chosen Noise library (D8); upgrade notes written.
+8. ADRs written for every constant marked wire-critical in section 6.4.
+
+## 8. Sequencing, ROI and the cut line
+
+### 8.1 Dependencies and critical path
+
+```text
+Phase 0 --+--> Phase 1 (additive, ships early)
+          |
+          +--> 2A --> 2B --+--> Phase 3 --> Phase 4 --> [Phase 9 gate] --> EPOCH ZERO
+                           |                   |
+                           +-------------------+--> Phase 5 --> Phase 6      (after Epoch Zero)
+                                               +--> Phase 7                  (after Epoch Zero)
+Phase 8 follows each mechanism it exposes.   R1-R4 are gated by criteria and sit off the critical path.
+```
+
+Critical path: 0, 2A, 2B, 3, 4, 9. Phases 1 and 2A are independent of each other and can alternate.
+
+### 8.2 Effort and value
+
+| Phase | Effort (sessions) | Closes | Value for effort |
+| --- | --- | --- | --- |
+| 0 | 3-6 | measurement | Very high. Everything else depends on it |
+| 1 | 3-6 | exposure (F5) | Very high. Ships on `main`, no break, helps against A1, A2 and A5 immediately |
+| 2A | 4-8 | F13 (structural) | High. Behaviour-preserving, unblocks everything |
+| 2B | 7-15 | F6, F7 | Very high. Closes two Critical findings |
+| 3 | 5-10 | F1, F2, F3 | Very high. Closes the two worst findings |
+| 4 | 15-25 | F8-F10, F12, F15 | Very high but the largest cost |
+| 5 | 7-15 | G4, G5 (part) | Medium-high. Depends on crowd size |
+| 6 | 5-10 | G5 | Medium. Helps against A4 only |
+| 7 | 7-25 | G7 | High value, long tail |
+| 8 | 3-6 | usability | Needed, not protective by itself |
+| 9 | 3-6 | assurance | Mandatory for release |
+
+Total range: roughly 60-125 focused sessions. This is a multi-month program, so the ordering below is
+what keeps it worth doing at every stopping point.
+
+### 8.3 The value ladder (what you have if you stop here)
+
+1. **After Phase 0 and 1.** Real measurements, and the phone is much quieter. A visible, no-break win.
+2. **After Epoch Zero with Phases 2-4.** Identity is off the air and off the links, and relays see only
+   opaque cells. The three critical classes of leak are closed.
+3. **After Phases 5-6.** Shape and origin become hard to infer even for colluding participants.
+4. **After Phase 7.** Forward secrecy and deniability.
+
+### 8.4 Minimum viable Epoch Zero (cut line)
+
+Included: Phases 0, 1, 2 (A and B), 3 and 4 with these reductions: pairwise tags and fan-out groups only
+(no shared group tags), image blobs over contact links only (D6 lighter option), abuse controls limited to
+quotas and priority, minimum Phase 9. Deferred past the cut line: Phases 5-8 beyond the basic degrade rule,
+store-level cover, and the ratchet. Because Phase 5 and 7 are negotiated inside the handshake, deferring
+them costs no second break.
+
+## 9. Key performance indicators
+
+Each KPI has a method and a gate. Baselines come from Phase 0.
+
+| ID | Metric | Method | Target | Phase |
+| --- | --- | --- | --- | --- |
+| K1 | Advert linkability across epochs | `linkability.py` on `ObserverTap` data; JVM ratchet test | No stable or correlated byte across rotation; 0 occurrences of `nodeId` | 3 |
+| K2 | Identity on links | Loopback transcript scan; sniffer run | 0 identifying bytes; entropy near 8 bits per byte | 2 |
+| K3 | Record and cell size uniformity | Transcript histogram | One size only | 4 |
+| K4 | Session shape leakage | Classifier on empty versus busy sessions | At most 55% accuracy (**H**) | 5 |
+| K5 | Origin inference by one honest-but-curious relay | `MeshSim` | Within 5 points of chance. Today: 100% (`senderId` in clear) | 4 |
+| K6 | Multi-site flood tracing | `MeshSim` with observer sites | Worse for the adversary than the Phase 4 result | 5 |
+| K7 | Battery cost | `batterystats`, fixed scenario | Within the budget set in Phase 0 (**H**: at most 25% over baseline when Active) | 1, 2, 5 |
+| K8 | Delivery ratio and latency | `MeshSim`; field test | Ratio within 2 points of baseline; latency budget set in Phase 0 | all |
+| K9 | Custody convergence | `liveFingerprint` parity | Identical across nodes | 4 |
+| K10 | Version partition | Two devices, old and new | No connection; legacy-listen prompt appears | Epoch Zero |
+| K11 | Emission exposure | `ObserverTap`: adverts and sessions per hour | Idle adverts down at least 60% (**H**) | 1 |
+
+## 10. Risk register
+
+| ID | Risk | Likelihood | Impact | Mitigation |
+| --- | --- | --- | --- | --- |
+| R1 | Battery drain from sessions, padding and cover | High | High | Budgeted per phase; K7 gate; degrade by participation level, never by shape |
+| R2 | Small user base makes blending and cover weak | High | High | State it (N5). Prefer measures that do not need a crowd (rotation, link confidentiality, blind envelope) first |
+| R3 | Android limits: radio address rotation not controllable, advertising-set quirks, scan restrictions | Medium | Medium | Phase 0 notes settle assumptions; design above L0 only |
+| R4 | Noise library fails F-Droid reproducibility or adds size | Medium | Medium | D8 decided before Phase 2B; test vectors; no native code on the APK path |
+| R5 | Spam and flooding once relays cannot filter by sender | High | High | Phase 4.7 controls; flooding-adversary scenario is a release gate |
+| R6 | Cover traffic becomes a fingerprint (distinguishable from real) | Medium | High | Same expiry and shape distributions; parity test; store-level cover stays off until proven |
+| R7 | Crypto implementation mistakes | Medium | Critical | Standard constructions only; vectors; external review (P9); no custom primitives |
+| R8 | A single contact `K_rdv` enables tracking by a compromised contact | Medium | Medium | Documented trade-off; rotation on block and suspected compromise |
+| R9 | Group messaging cost explodes under fan-out | Medium | Medium | Fan-out only up to 8 members; shared tag beyond (D4) |
+| R10 | Discovery latency too slow with roles and bursts | Medium | Medium | Role probability tuned against measured latency; Active mode is faster |
+| R11 | Delayed origination confuses users ("sending..." for minutes) | Medium | Medium | Honest UI in Phase 8; the mesh already has a delivered state |
+| R12 | Scope and maintainer bandwidth | High | High | Value ladder and cut line (8.3, 8.4); additive phases ship alone; the break is batched |
+| R13 | Custody convergence regresses with new keys | Medium | High | `liveFingerprint` parity is a gate; ADR for the wire-critical constants |
+| R14 | Phase 0 shows an assumption here is wrong | Medium | Medium | Phase 0 is first by design; amend this document in the same commit as the finding |
+
+## 11. Open decisions
+
+Each needs an ADR when settled. "Decide by" is the first phase that cannot start without it.
+
+| ID | Question | Options | Recommendation | Decide by |
+| --- | --- | --- | --- | --- |
+| D1 | Epoch length | 5, 15, 30 minutes | 15 minutes, matching typical address rotation; revisit after Phase 0 notes | 3 |
+| D2 | Noise suite | ChaChaPoly or AESGCM; patterns NN+IK | `25519_ChaChaPoly_SHA256`; check platform support in Phase 0 | 2B |
+| D3 | Cell size | 512, 1024, 2048 bytes | 1024, fitted to the size census; minimise padding overhead | 4 |
+| D4 | Group addressing | Fan-out, shared tag, sender keys | Fan-out up to 8, shared tag beyond | 4 |
+| D5 | Digest cue | Salted cue, or drop and connect more | Salted cue; measure the power delta of dropping it | 3 |
+| D6 | Image blob lane | Cells in custody, or contact-link transfer | Contact-link transfer for Epoch Zero; revisit | 4 |
+| D7 | Default posture | Closed or Open | Closed | 3 |
+| D8 | Noise library | In-house composition on JCA primitives, or a vetted library | Decide after a dependency and reproducibility audit | 2B |
+| D9 | Guard count and rotation | 1-3 guards; weeks versus months | 2-3, weeks | 6 |
+| D10 | Store-level cover | Off, or on at a budget | Off until `MeshSim` shows net benefit | 5 |
+
+## 12. First commits
+
+Phase 0 and Phase 1, written as small commits in the repository's existing conventional style. Each step
+keeps the suite green; after any `MeshTransport` interface change run `:app:testDebugUnitTest`.
+
+1. `docs(decisions): ADR 016 anti-tracking program, SMS parked`
+2. `feat(debug): ObserverTap sighting log (debug source set only)`
+3. `feat(debug): export ObserverTap CSV through the debug bridge`
+4. `chore(scripts): privacy/linkability.py analysis of ObserverTap CSVs`
+5. `test(privacy): PrivacyInvariantTest ratchet encoding today's advert leaks (F1, F3)`
+6. `test(privacy): ratchet for NAN cue payload (F2)`
+7. `feat(debug): wire-size census counter by frame type`
+8. `test(sim): MeshSim skeleton -- nodes, mobility, contact windows`
+9. `test(sim): passive observer sites and origin-inference metric`
+10. `test(sim): validate MeshSim delivery against the 8-hop flood baseline`
+11. `docs(privacy): record Phase 0 baselines and OS behaviour notes`
+12. `feat(mesh): AdvertSchedule (pure Kotlin) with injectable clock and random source`
+13. `test(mesh): AdvertSchedule role and burst distributions`
+14. `feat(ble): drive the advertiser from AdvertSchedule`
+15. `feat(ble): TX power policy by activity`
+16. `feat(mesh): randomized send order and widened relay jitter`
+17. `feat(wifiaware): align cue-plane activity with the role schedule`
+18. `docs(privacy): record Phase 1 results against K7, K8, K11`
+
+## 13. References
+
+Verification status is stated honestly: "read" means the source was consulted while writing this document;
+"from memory" means it must be checked before being cited anywhere public.
+
+| Source | Relevance | Status |
+| --- | --- | --- |
+| Givehchian et al., "Evaluating Physical-Layer BLE Location Tracking Attacks on Mobile Devices", IEEE S&P 2022 | RF fingerprinting of phones, bypass of address randomization | read |
+| Givehchian et al., "Practical Obfuscation of BLE Physical-Layer Fingerprints on Mobile Devices" | Chipset-level frequency-offset obfuscation, evaluated on the TI CC2640 | read |
+| Becker, Li, Starobinski, "Tracking Anonymized Bluetooth Devices", PETS 2019 | Payload fields that link across address rotation | cited within the sources above |
+| Martin et al., "Handoff All Your Privacy", PETS 2019 | Linkable fields and counters in Apple's BLE protocols | cited within the sources above |
+| Vanhoef et al., "Why MAC Address Randomization Is Not Enough", AsiaCCS 2016 | Wi-Fi discovery leaks despite randomization | cited within the sources above |
+| Piotrowska et al., "Loopix: An Anonymous Communication System", USENIX Security 2017 | Providers, Poisson mixing, cover loops | from memory |
+| Danezis and Goldberg, "Sphinx: A Compact and Provably Secure Mix Format", IEEE S&P 2009 | Fixed-size layered packets (track R1) | from memory |
+| Perrin, "The Noise Protocol Framework" | Handshake patterns NN and IK | from memory |
+| Marlinspike and Perrin, "The X3DH Key Agreement Protocol" and "The Double Ratchet Algorithm" | Phase 7 | from memory |
+| DP-3T and Apple Find My rolling identifier designs | Rolling rendezvous tokens | from memory |
+| Albrecht et al., "Mesh Messaging in Large-scale Protests: Breaking Bridgefy", CT-RSA 2021 | Cautionary precedent for mesh messengers | from memory |
+| Overlier and Syverson, "Locating Hidden Servers", IEEE S&P 2006 | Origin of the entry-guard rationale | from memory |
+
+## 14. Change log
+
+| Date | Change |
+| --- | --- |
+| 2026-12-14 | First version. Audit read from `98b2dae`. |
