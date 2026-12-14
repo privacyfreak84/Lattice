@@ -27,6 +27,10 @@ over cleverness. Start with `.agents/context/architecture.md` for the subsystem 
   relevant reference — `.agents/context/mesh-transport.md` (radios / NAN / BLE),
   `.agents/context/wire-format.md` (CBOR wire), `.agents/context/store-and-forward.md` (custody /
   convergence), `.agents/context/e2e-encryption.md` (crypto).
+- **When changing discovery adverts (BLE advert / Wi-Fi Aware publish), the link handshake, the wire
+  envelopes, relay timing, or custody keying:** READ `docs/ANTI_TRACKING_ROADMAP.md` — the active
+  privacy program, its audit and the single coordinated wire break ("Epoch Zero") these changes belong
+  to. Don't land a wire-affecting change outside it.
 - **When writing or running tests, or checking accessibility:** READ `.agents/context/testing.md` (unit +
   Robolectric Room + seeded UI / FTL + black-box UIAutomator + the accessibility/ATF suite that mirrors the
   Play pre-launch report).
