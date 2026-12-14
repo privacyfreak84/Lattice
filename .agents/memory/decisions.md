@@ -234,3 +234,33 @@ So we own the analyze loop: **CameraX** (`camera-core`/`camera2`/`lifecycle`/`vi
 The four-ABI `.so` CameraX adds ride the existing `keepDebugSymbols` no-strip opt-out, so ADR 014's
 reproducibility contract is unaffected (verified: unstripped, timestamps normalized). Detail:
 `context/distribution.md`.
+
+## 016. Anti-tracking program (VEIL) replaces SMS as the active priority; one coordinated wire break
+
+Status: Accepted (2026-12-14)
+
+SMS bootstrapping (batch 5) stalled the project and is parked; the re-entry conditions are in
+`docs/ANTI_TRACKING_ROADMAP.md` section 1.2. The active priority is resistance to physical tracking and
+metadata analysis, scoped to Android phones, BLE plus Wi-Fi Aware, no companion hardware.
+
+A code audit at `98b2dae` found: the stable 16-byte `nodeId` in every BLE advert and Wi-Fi Aware cue; a
+plaintext, unauthenticated `HELLO`; insecure L2CAP channels and an app-wide NDP PMK that ships in the source
+(links are not confidential); and sender, recipient, type, timestamp and hop count in clear routing
+metadata. MAC randomization cannot help while the identity rides above it.
+
+Decisions:
+
+1. Adversaries A1-A4 are in scope. RF forensics (A5) is bounded to unlinkability between the RF identity and
+   the Lattice identity plus reduced exposure; a software app cannot change the physical-layer fingerprint.
+   Global and compromised-OS adversaries (A6) are out.
+2. All wire-breaking work (Noise links, rotating discovery, fixed-size cells) is batched into **one**
+   coordinated break, "Epoch Zero", landing on `main` behind build flags that stay off in release until the
+   release commit. Additive work ships on the normal cadence. No dual-stack: advertising the old format
+   would defeat the purpose.
+3. Phase 0 (instruments: `ObserverTap`, linkability analysis, ratchet tests, `MeshSim`, power and size
+   baselines) comes before any behavioural change.
+4. Flooding stays the distribution primitive; a routing table would be a tracking oracle. Layered routing is
+   a gated research track, not a phase.
+5. No exit or gateway role may be added without its own threat model. SMS would be one.
+
+Full plan, audit, KPIs and open decisions: `docs/ANTI_TRACKING_ROADMAP.md`.
