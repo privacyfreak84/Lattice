@@ -804,6 +804,28 @@ Each KPI has a method and a gate. Baselines come from Phase 0.
 | K10 | Version partition | Two devices, old and new | No connection; legacy-listen prompt appears | Epoch Zero |
 | K11 | Emission exposure | `ObserverTap`: adverts and sessions per hour | Idle adverts down at least 60% (**H**) | 1 |
 
+### 9.1 K5's first reading, and what it does to the Phase 4 gate
+
+Simulated on 2026-12-24: 30 walkers in threes, five minutes, Bluetooth links at measured speeds, everyone messaging
+(`OriginSpiesTest`, seed 1, averaged over 50 random draws of who colludes). Each figure is the share of the frames the
+colluders saw whose author they named. Sealed receipts count as frames, since a carrier cannot tell them apart.
+
+| Colluding | Today | Sender hidden, hop count left | Both hidden, "whoever handed it over first" | Blind guess |
+| --- | --- | --- | --- | --- |
+| 1 of 30 | 100 % | 17 % | 16 % | 3 % |
+| 3 of 30 | 100 % | 35 % | 31 % | 4 % |
+| 6 of 30 | 100 % | 55 % | 49 % | 4 % |
+
+So blinding the envelope is most of the work and not all of it: one curious phone still does 12 points better than
+guessing, and the Phase 4 gate asks for 5. The rest is timing, which only Phase 5's holding and shuffling touches.
+**Either K5's gate moves to Phase 5, or Phase 4 brings a minimal hold with it.** One seed and one crowd shape: run others
+before settling it.
+
+```sh
+./gradlew :app:testDebugUnitTest --tests '*OriginSpiesTest.aCrowds*' -Pknit.meshSim=1 -Pknit.meshSimWalkers=30 \
+  -Pknit.meshSimMinutes=5 -Pknit.meshSimHeap=3g $(cat scripts/upstream/test-flags.txt)
+```
+
 ## 10. Risk register
 
 | ID | Risk | Likelihood | Impact | Mitigation |
