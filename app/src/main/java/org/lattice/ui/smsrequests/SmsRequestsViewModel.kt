@@ -67,14 +67,14 @@ class SmsRequestsViewModel(
             // refuses everything further from that sender.
             pending
                 .filter { it.nodeId !in blocked }
-                .map { peer ->
+                .mapNotNull { peer ->
+                    // The query only ever returns rows with a number; one without could not be answered anyway.
+                    val number = peer.phoneNumber ?: return@mapNotNull null
                     SmsRequestRow(
                         nodeId = peer.nodeId,
                         title = displayNameFor(peer.name, peer.nodeId),
                         avatarHash = peer.avatarHash,
-                        // Non-null by construction — observePendingSmsRequests only ever returns rows
-                        // with phoneNumber IS NOT NULL.
-                        phoneNumber = peer.phoneNumber!!,
+                        phoneNumber = number,
                     )
                 }.sortedBy { it.title }
         }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())

@@ -216,7 +216,7 @@ class SmsTransport(
      * itself throws; there's no delivery acknowledgment either way — SMS has none in this transport, same
      * as every other frame that isn't itself a [FrameType.RECEIPT].
      */
-    suspend fun sendRaw(
+    fun sendRaw(
         phoneNumber: String,
         wire: WireEnvelope,
     ): Boolean {
@@ -245,7 +245,7 @@ class SmsTransport(
 
     private fun onSmsReceived(intent: Intent) {
         val messages = getMessagesFromIntent(intent)
-        if (messages == null || messages.isEmpty()) {
+        if (messages.isNullOrEmpty()) {
             Log.w(TAG, "onSmsReceived: no SmsMessages in intent")
             return
         }
