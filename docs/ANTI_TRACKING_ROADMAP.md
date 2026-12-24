@@ -2,16 +2,16 @@
 
 | | |
 | --- | --- |
-| Status | Planned. Nothing in this document is implemented yet. |
-| Written | 2026-12-14 |
-| Code baseline | `98b2dae` (`main`, 2026-08-17). Every audit finding below was read from this commit. |
+| Status | Phase 0's instruments are built; its measurements need phones. Knit 2.15.0 closed parts of phases 2, 3 and 7 (section 3.1). |
+| Written | 2026-12-14, amended 2026-12-24 |
+| Code baseline | The Knit 2.15.0 merge, 2026-12-24. Section 3 was read again from it; the first audit was of `98b2dae`. |
 | Owner | F |
 | Supersedes | SMS transport work as the active priority (see section 1.2) |
 
 This is the source of truth for making Lattice resistant to physical tracking and metadata
 analysis. `AGENTS.md` routes here before any change to discovery adverts, the link handshake, the wire
 envelopes, relay timing, or custody keying. Durable decisions made while executing this plan go to
-`.agents/memory/decisions.md`; the one-paragraph summary lives in `.agents/memory/roadmap.md`.
+`.agents/memory/decisions/`; the one-paragraph summary lives in `.agents/memory/roadmap.md`.
 
 ## 0. How to use this document
 
@@ -51,12 +51,12 @@ The companion-radio option (a dedicated device that randomizes its RF fingerprin
 
 SMS bootstrapping (batch 5) is parked because it stalled the project. State at parking:
 
-- Built: `SmsTransport` receive-side rewrite, `OwnProfileEnvelope`, `SmsBootstrap` (explicit-accept
-  gate), `SmsRequestsViewModel`/`SmsRequestsScreen`, nav wiring, v2 to v3 migration.
+- Built: `SmsTransport`, `SmsBootstrap` (explicit-accept gate), `SmsRequestsViewModel`/`SmsRequestsScreen`, nav wiring
+  and the migration. Off in every build unless it is given `-PsmsPlane=true` (ADR 2026-12.pg4d).
 - Open: the pending-requests screen was observed empty on a real device after first contact. Debug
   logging for the whole receive chain landed in `98b2dae`; root cause is unconfirmed.
-- `.agents/context/sms-transport.md` still describes parts of batch 5 as "not yet built". Those parts
-  are built; the doc carries a status banner.
+- Fixed 2026-12-24: it sent every frame it was handed, relayed ones included, to every contact with a number. Now only
+  this phone's own direct messages, to the person addressed (`SmsRouting`).
 
 SMS may return only if all of these hold:
 
@@ -137,33 +137,67 @@ Capabilities by adversary:
 - **Sybil and flooding abuse.** Removing sender authentication from relays (G3) makes spam control
   harder. Section 6, Phase 4.7 addresses it; it remains the weakest part of the design.
 
-## 3. Ground-truth audit (as of `98b2dae`)
+## 3. Ground-truth audit (as of the Knit 2.15.0 merge, 2026-12-24)
 
-Severity is against the in-scope adversaries. "Closed by" names the phase that fixes it.
+Severity is against the in-scope adversaries. "Closed by" names the phase that finishes it. The first audit, of `98b2dae`,
+is in this file's history. `PrivacyInvariantTest` holds the ones a JVM test can count, under the same numbers.
 
-| ID | Finding | Evidence | Exposes | Adv. | Sev. | Closed by |
+| ID | Finding | Now | Exposes | Adv. | Sev. | Closed by |
 | --- | --- | --- | --- | --- | --- | --- |
-| F1 | Every BLE advert carries the stable 16-byte `nodeId` in clear | `mesh/bluetooth/BleAdvertPayload.kt` | Identity, presence | A1 A2 | Critical | 3 |
-| F2 | Wi-Fi Aware publish and cue payload is the text `nodeId\|version\|d<digest>` | `mesh/wifiaware/NanCueCodec.kt` | Identity, presence | A1 A2 | Critical | 3 |
-| F3 | The advert's digest cue (low 32 bits of the store version) changes out of step with address rotation, so it links rotations | `BleAdvertPayload.kt`, `StoreDigest.kt` | Linkage across epochs | A1 A2 | High | 3 |
-| F4 | Fixed service UUID and NAN service name act as a "Lattice user" flag | `BleConstants.kt`, `WifiAwareTransport.kt` | Participation | A1 A2 | Medium (partly inherent) | accept; 5 reduces exposure |
-| F5 | Always-on connectable, scannable adverts about once a second at medium TX power | `BleAdvertiser.kt` (`start`) | Exposure time and range; RF fingerprint samples | A1 A2 A5 | High | 1 |
-| F6 | Links are not confidential: BLE uses insecure L2CAP channels; the NDP uses one app-wide PMK that ships in the source | `BluetoothMeshTransport.kt` (`listenUsingInsecureL2capChannel`, `createInsecureL2capChannel`); `WifiAwareTransport.kt` (`setPmk(PMK)`) | Every link byte, including metadata | A3 | Critical | 2 |
-| F7 | `HELLO` sends the `nodeId` in plaintext and unauthenticated; the accept-any responder reveals it to anyone who connects | `mesh/link/LinkHandshake.kt` | Identity | A3 | Critical | 2 |
-| F8 | Routing metadata in clear: `type`, `id`, `senderId`, `sentAt`, `recipientId`, group roster. The Ed25519 signature is verifiable by anyone, so authorship is non-deniable | `mesh/protocol/Wire.kt` (`RelayEnvelope`) | Social graph, timing, authorship | A3 A4 | Critical | 4 |
-| F9 | `ttl`/`hops` are in clear and unsigned; `hops == 0` marks the originator at the first hop. `senderId` equal to the link peer's `nodeId` proves origin outright | `Wire.kt` (`WireEnvelope`, `relayed()`) | Entry point | A3 A4 | High | 4, 5 |
-| F10 | The frame `id` is identical at every hop and every site, so one flood can be traced end to end | `Wire.kt`, `SeenSet.kt` | Flood tracing, multi-site correlation | A2 A4 | High | 4, 5 |
-| F11 | Relay timing is a 150 ms jitter window and nothing else: no batching, no reordering, send order follows store order | `MeshRouter.kt` | Timing correlation | A2 A4 | Medium | 1, 5 |
-| F12 | `PROFILE` frames (display name, status, avatar hash bound to `nodeId`) flood and are custodied in clear | `InboundPipeline.kt`, `Wire.kt` | Identity binding for anyone relaying | A3 A4 | High | 4 |
-| F13 | Per-peer state is keyed by `nodeId` throughout (presence, backoff, promotion, NAN rotation) | `BlePresenceTracker.kt`, `ConnectBackoffPolicy.kt`, `PromotionPolicy.kt`, `WifiAwareTransport.kt` | Structural: blocks identity-free peering | n/a | Structural | 2 |
-| F14 | Static keys with no forward secrecy; receipts, reactions and typing cues are signed but clear metadata | `.agents/memory/roadmap.md`, `e2e-encryption.md` | Retroactive decryption, behaviour metadata | A4 | High | 5, 7 |
-| F15 | Blob requests relay hop by hop by content hash | `Wire.kt` (`BLOB_REQ`) | What a user fetches | A4 | Medium | 4 |
+| F1 | Every BLE advert carried the stable 16-byte `nodeId` in clear | **Mostly closed.** A tag that changes every 15 minutes, resolvable by direct contacts only (ADR 2026-11.xp6d). A phone without extended advertising still airs its id | Identity, presence | A1 A2 | Medium | Epoch Zero |
+| F2 | The Wi-Fi Aware publish and cue are the text `nodeId`, version, digest | **Open.** Knit parked it: an old build refuses to answer a tag (`docs/NEXT_WIRE_BREAK.md` item 13) | Identity, presence | A1 A2 | Critical | 3 |
+| F3 | The digest cue changes out of step with address rotation, so it links rotations | **Closed on Bluetooth** (zero while blinded). Open on Wi-Fi Aware, beside the id | Linkage across epochs | A1 A2 | Low until F2 closes | 3 |
+| F4 | Fixed service UUID and NAN service name act as a "Lattice user" flag | Open. They say "Knit or Lattice", which is the larger crowd | Participation | A1 A2 | Medium (partly inherent) | accept; 5 reduces exposure |
+| F5 | Always-on adverts about once a second | **Worse.** Power went from medium to high, and a second set repeats the advert on the long-range Coded PHY (`BleAdvertiser`, `codedParams`) | Exposure time and range; RF fingerprint samples | A1 A2 A5 | High | 1 |
+| F6 | Links were not confidential | **Closed between current builds.** AES-256-GCM under an ephemeral key exchange, on both radios (`LinkSeal`, ADR 2026-11.8mhs). A link to an older build is still plain | Every link byte | A3 | Low | Epoch Zero |
+| F7 | `HELLO` sent the `nodeId` in plaintext and unauthenticated | **Closed to a listener**, inside the seal, and the id is proven (ADR 2026-11.264w). Open to a prober: anyone who connects is told the id | Identity | A3 | High | 2 |
+| F8 | Routing metadata in clear to every relay: `type`, `id`, `senderId`, `sentAt`, `recipientId`, group roster; an Ed25519 signature anyone can check | **Open.** The seal hides it from a listener, not from a participant. Receipts and reactions are now sealed inside direct messages | Social graph, timing, authorship | A4 | Critical | 4 |
+| F9 | `hops == 0` marks the originator at the first hop | Open | Entry point | A4 | High | 4, 5 |
+| F10 | The frame `id` is identical at every hop and every site | Open, to participants | Flood tracing, multi-site correlation | A4 | High | 4, 5 |
+| F11 | Relay timing is a 150 ms jitter window and nothing else | Open | Timing correlation | A2 A4 | Medium | 1, 5 |
+| F12 | `PROFILE` frames (name, status, avatar hash bound to `nodeId`) flood and are custodied in clear | Open | Identity binding for anyone relaying | A4, and A1 through F16 | High | 4 |
+| F13 | Per-peer state is keyed by `nodeId` throughout | Started: `AdvertAliases` keeps sightings by the form heard until it resolves | Structural: blocks identity-free peering | n/a | Structural | 2 |
+| F14 | Static keys with no forward secrecy; receipts, reactions and typing cues in clear | **Closed** for direct messages and groups (ratchets, sender keys). A typing cue still names its sender | Retroactive decryption, behaviour metadata | A4 | Low | 5 |
+| F15 | Blob requests relay hop by hop by content hash | Open | What a user fetches | A4 | Medium | 4 |
+| F16 | **New.** Small flooded frames are also broadcast beside the links, to anyone in range: on Bluetooth side-channel pages (`BleSideChannel`) and Wi-Fi Aware messages. Room posts, profiles, group updates and typing cues decode to their author's `nodeId` with no key and no connection | Open | Identity and name, next to the blinded advert | A1 A2 | Critical | 4, or sooner (section 3.2) |
 
 **What is already good and must be preserved:** flooding with no routing table (a routing table would be
 a tracking oracle); end-to-end encrypted content; identity independent of any radio address
 (`BlePresenceTracker`); signature and verbatim-forwarding discipline (`signed`/`sig` pass through relays
 byte for byte); the convergent custody rule; injectable jitter and fakes that make `MeshRouter` testable
 off-device.
+
+### 3.1 What Knit 2.15.0 changed for this plan
+
+Knit reached several of these findings on its own and fixed what an additive change could reach. Lattice took all of it
+(ADR 2026-12.cuka), so:
+
+- **Phase 2B is half done.** Links are confidential and forward secret with a construction of Knit's own rather than Noise.
+  What is left is hiding the id from whoever connects: an anonymous link, and a contact link that a stranger cannot
+  complete. D2 and D8 become "extend `LinkHandshake`, or replace it", not "add a library".
+- **Phase 3 is done for Bluetooth and untouched for Wi-Fi Aware.** `BlindTag` is this document's rendezvous token under
+  another name: a per-node key given to contacts, a MAC over a 15-minute slot. D1 is settled at 15 minutes and D5 at "drop
+  the cue". The per-node key keeps risk R8 as written.
+- **Phase 7 is done** but for deniability: every flooded frame still carries an Ed25519 signature.
+- **Phase 0's `MeshSim` exists.** Knit has a simulator that walks whole nodes about (`app/src/test/.../mesh/sim`,
+  `.agents/context/testing.md`), with contact statistics checked against published Bluetooth traces. This program adds the
+  observers to it.
+- **Phase 1 is more urgent than it was**, because of F5, and harder: the transport now has rotation, a Coded set, side pages
+  and a dial order that all assume an advert is always up.
+
+### 3.2 F16, and why it comes before Phase 1
+
+A blinded advert protects a phone that is only standing there. As soon as its owner posts in the room, renames
+themselves or updates a group, the same phone broadcasts a page with their `nodeId` in it, and for a profile their name,
+to any scanner in reach. Relays re-air what they first hear, so a page does not prove its author is near, but its header
+carries the hop count, and zero hops means the phone airing it wrote it. Whoever hears that beside an advert whose tag
+just changed can put the name back on the tag. How often that happens in a day is what the first measurement is for.
+
+It needs no wire break to stop: the pages and Aware messages only save time, and every frame they carry also goes over the
+links. The choice is between dropping the author-bearing types from the broadcast lane (a room post then waits for a link,
+seconds instead of a fraction of one, and phones that hear each other but never link lose it), and sealing a page under a
+key that changes with the slot and only contacts hold (strangers in a room then stop hearing each other's posts by page).
+D11 asks for the decision, since it trades something users can feel.
 
 ## 4. Design doctrine
 
@@ -278,28 +312,22 @@ no later phase can be called done.
 
 **Deliverables.**
 
-1. **ADR 016** in `.agents/memory/decisions.md`: the pivot, the threat model scope, the single coordinated
-   break, and SMS parked (written alongside this document).
-2. **`ObserverTap`** (debug source set only): logs every sighting the device's own scanner makes: raw BLE
-   service data, address, RSSI and timestamp; raw Wi-Fi Aware discovery payloads. Exported through the
-   existing debug bridge (`.agents/context/debug-bridge.md`). It is the in-repo stand-in for an attacker's
-   scanner and is never compiled into release.
-3. **`scripts/privacy/linkability.py`**: consumes `ObserverTap` CSVs and reports, per device, how many
-   addresses were used, which byte positions stay constant across address changes, per-byte entropy,
-   rotation intervals, and whether any field changes out of step with the address.
-4. **Ratchet tests** (`PrivacyInvariantTest`): JVM tests that encode adverts across simulated epochs and
-   assert leak counters are no worse than the recorded baseline (for F1: the `nodeId` appears in 100% of
-   adverts). A phase lowers the baseline to zero in the same commit that fixes the leak. A regression
-   fails CI.
-5. **`MeshSim`**: a JVM simulation harness in the test source set that reuses the pure-Kotlin `MeshRouter`
-   and the `FakeLoopTransport` pattern. It models N nodes with mobility, contact windows, store capacity
-   and a set of passive observer sites, and emits the metrics in section 9 (origin inference, flood
-   tracing, delivery ratio, latency, storage). It keeps `MeshRouter` Android-free as `rules/mesh.md`
-   requires.
+1. **The decision record**: ADR 2026-12.nn9x. Done.
+2. **`ObserverTap`** (debug source set only). Built. One phone becomes the attacker's scanner: its own Bluetooth scans and
+   Wi-Fi Aware subscribe, apart from the mesh's, log every discovery payload raw, with the node id a stranger can read in it.
+   Driven by `…debug.OBSERVE` (`.agents/context/debug-bridge.md`). It was planned as a hook in the app's own scanner; a
+   listener apart leaves the shipped code alone and hears what the mesh's filters drop.
+3. **`scripts/privacy/linkability.py`**. Built. Reads those logs: names in clear, the bytes that tell phones apart, phones
+   followed across address changes by bytes or by the clock, and fields out of step with the address.
+4. **Ratchet tests** (`PrivacyInvariantTest`). Built. The leaks a JVM test can count, each against a recorded number; it fails
+   when one grows and when one shrinks unrecorded.
+5. **`MeshSim`**. Knit's, plus `OriginSpies`: how often colluding participants name a frame's author once the frame no
+   longer does. Passive observer sites, which K6 needs, are not built.
 6. **Power baseline**: a fixed scenario (screen off, mesh on, 8 hours; plus an interactive hour) measured
    with `dumpsys batterystats` on the maintainer's phones. This sets the battery budget (K7).
-7. **Size census**: a debug counter recording the distribution of `WireEnvelope` sizes by type over a week
-   of real use. It decides the cell size (D3).
+7. **Size census**. Built as a reading of custody rather than a counter: `…debug.OBSERVE --es op sizes` answers the sizes
+   by type and what padding them to 512, 1024 or 2048 bytes would air. Read it now and then over a week of real use. It
+   decides the cell size (D3).
 8. **OS behaviour notes**, recorded from the baseline: does restarting the advertising set change the
    radio address; how often does the address rotate; does the L2CAP PSM persist across rotations; do
    scans emit scan requests; what does the NDP interface address do. These settle assumptions the later
@@ -811,30 +839,42 @@ Each needs an ADR when settled. "Decide by" is the first phase that cannot start
 | D8 | Noise library | In-house composition on JCA primitives, or a vetted library | Decide after a dependency and reproducibility audit | 2B |
 | D9 | Guard count and rotation | 1-3 guards; weeks versus months | 2-3, weeks | 6 |
 | D10 | Store-level cover | Off, or on at a budget | Off until `MeshSim` shows net benefit | 5 |
+| D11 | Broadcast lane (F16) | Keep it; drop author-bearing types; seal pages to contacts | Drop profiles and group updates from it now, which cost nobody a visible second; decide room posts and typing on measured delay | 1 |
+| D12 | Whose break (section 7) | Knit's next one, or one of Lattice's own | Bring items 13 and F8-F10 to Knit's first: a joint break keeps the larger crowd (R2) | 3 |
 
 ## 12. First commits
 
 Phase 0 and Phase 1, written as small commits in the repository's existing conventional style. Each step
 keeps the suite green; after any `MeshTransport` interface change run `:app:testDebugUnitTest`.
 
-1. `docs(decisions): ADR 016 anti-tracking program, SMS parked`
-2. `feat(debug): ObserverTap sighting log (debug source set only)`
-3. `feat(debug): export ObserverTap CSV through the debug bridge`
-4. `chore(scripts): privacy/linkability.py analysis of ObserverTap CSVs`
-5. `test(privacy): PrivacyInvariantTest ratchet encoding today's advert leaks (F1, F3)`
-6. `test(privacy): ratchet for NAN cue payload (F2)`
-7. `feat(debug): wire-size census counter by frame type`
-8. `test(sim): MeshSim skeleton -- nodes, mobility, contact windows`
-9. `test(sim): passive observer sites and origin-inference metric`
-10. `test(sim): validate MeshSim delivery against the 8-hop flood baseline`
-11. `docs(privacy): record Phase 0 baselines and OS behaviour notes`
-12. `feat(mesh): AdvertSchedule (pure Kotlin) with injectable clock and random source`
-13. `test(mesh): AdvertSchedule role and burst distributions`
-14. `feat(ble): drive the advertiser from AdvertSchedule`
-15. `feat(ble): TX power policy by activity`
-16. `feat(mesh): randomized send order and widened relay jitter`
-17. `feat(wifiaware): align cue-plane activity with the role schedule`
-18. `docs(privacy): record Phase 1 results against K7, K8, K11`
+Phase 0, done 2026-12-24 but for what needs phones:
+
+1. The decision record, `ObserverTap` and its bridge action, `linkability.py`, `PrivacyInvariantTest` (F1-F3, F8-F10, F12,
+   F16), the size census, and origin inference in the simulator.
+2. **Needs phones:** `docs(privacy): record Phase 0 baselines and OS behaviour notes`. The runs are in section 12.1.
+
+Then:
+
+3. `fix(mesh): keep profiles and group updates off the broadcast lane` (F16, D11), with the ratchet lowered.
+4. `test(sim): what Beacon and Seeker roles cost in deliveries`. `AdvertSchedule` is written and tested, and wired to nothing;
+   the simulator says whether half the crowd may be silent before a radio does.
+5. `feat(ble): drive the advertiser from AdvertSchedule`, with a Seeker dialing every Beacon it hears.
+6. `feat(ble): TX power policy by activity`, and the Coded set only while someone is worth reaching at range.
+7. `feat(mesh): randomized send order and widened relay jitter`
+8. `feat(wifiaware): align cue-plane activity with the role schedule`
+9. `docs(privacy): record Phase 1 results against K7, K8, K11`
+
+### 12.1 The measurements Phase 0 still needs
+
+Two phones on a debug build, better three. One observes with its mesh paused; the others run the mesh, screen off.
+
+1. **Linkability (K1, K11).** `…debug.OBSERVE --es op start` on the observer, an hour with nobody typing, then
+   `linkability.py run.csv --phones <n>`. Again with the phones posting in the room, which shows F16.
+2. **OS notes.** From the same log: how long an address lives, whether the port changes with it, whether the two radios' and
+   the pages' addresses change together.
+3. **Battery (K7).** The fixed scenario: eight hours screen off with the mesh on, and one hour in use, `dumpsys batterystats`
+   before and after.
+4. **Sizes (D3).** `…debug.OBSERVE --es op sizes` on a phone that is really used, a few times over a week.
 
 ## 13. References
 
@@ -861,3 +901,4 @@ Verification status is stated honestly: "read" means the source was consulted wh
 | Date | Change |
 | --- | --- |
 | 2026-12-14 | First version. Audit read from `98b2dae`. |
+| 2026-12-24 | Knit 2.15.0 merged: audit read again, F16 found, section 3.1 maps what Knit already closed, D11 and D12 opened. Phase 0's instruments built. |
