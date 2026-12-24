@@ -1,8 +1,10 @@
 package org.lattice
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import org.lattice.mesh.bluetooth.BleAdmissionPolicy
 import org.lattice.mesh.bluetooth.BlePresenceTracker
 import org.lattice.mesh.bluetooth.PromotionConfig
 import org.lattice.mesh.bluetooth.PromotionPolicy
@@ -115,6 +117,28 @@ class PromotionPolicyTest {
     }
 
     @Test
+    fun aDoorbellLinkOutOfPresenceIsScoredTheFloorNotShedFirst() {
+        // A backgrounded iPhone's link (interop audit AND-3): out of presence it scores −90, not −127, so a weak
+        // candidate no longer evicts it at the budget. A floor low enough to let the −100 dBm candidate through
+        // isolates the hysteresis; at the shipped −90 floor it never promotes at all.
+        val lowFloor = PromotionConfig(rssiFloorDbm = -110)
+        val strong = (1..5).map { link("s$it", -60.0) }
+        val doorbell = link("iphone", BleAdmissionPolicy.linkRssi(null, neverSighted = false, doorbell = true))
+        val absent = link("iphone", BleAdmissionPolicy.linkRssi(null, neverSighted = false))
+
+        val weak = PromotionPolicy.decide(listOf(cand("far", -100.0)), strong + doorbell, emptySet(), lowFloor)
+        assertTrue("−100 is within 8 dB of −90", weak.promote.isEmpty() && weak.evict.isEmpty())
+        // The same link scored the old way would have gone.
+        val before = PromotionPolicy.decide(listOf(cand("far", -100.0)), strong + absent, emptySet(), lowFloor)
+        assertEquals(listOf("iphone"), before.evict)
+
+        // As for any −90 link, a candidate 8 dB clear of it still replaces it.
+        val clear = PromotionPolicy.decide(listOf(cand("near", -82.0)), strong + doorbell, emptySet(), PromotionConfig())
+        assertEquals(listOf("near"), clear.promote)
+        assertEquals(listOf("iphone"), clear.evict)
+    }
+
+    @Test
     fun freshLinksYoungerThanMinHoldAreNotEvicted() {
         // Every link is younger than linkMinHoldMs → none is evictable, so even a very strong candidate waits.
         val d =
@@ -139,5 +163,61 @@ class PromotionPolicyTest {
             )
         assertEquals(setOf("e", "d"), d.evict.toSet())
         assertTrue(d.promote.isEmpty())
+    }
+
+    @Test
+    fun aZeroBudgetShedsEveryEvictableLinkAndPromotesNobody() {
+        // The debug link cap at 0: a phone that holds no Bluetooth links (fresh ones go once they're evictable).
+        val d =
+            PromotionPolicy.decide(
+                candidates = listOf(cand("x", -40.0)),
+                links = listOf(link("a", -50.0), link("b", -60.0), link("c", -55.0, age = 1_000)),
+                backoff = emptySet(),
+                config = cfg.copy(maxLinks = 0),
+            )
+        assertEquals(setOf("a", "b"), d.evict.toSet())
+        assertTrue(d.promote.isEmpty())
+    }
+
+    @Test
+    fun msUntilDueIsTheFirstAdmittedCandidateToRipen() {
+        // 4 s and 9 s into a 12 s dwell: the first ripens in 3 s. The ripe one, the weak one and the backed-off one
+        // wait on nothing the clock can bring (ADR 2026-10.pj9w).
+        val wait =
+            PromotionPolicy.msUntilDue(
+                candidates =
+                    listOf(
+                        cand("young", -60.0, dwell = 4_000),
+                        cand("older", -70.0, dwell = 9_000),
+                        cand("ripe", -60.0, dwell = 12_000),
+                        cand("weak", -85.0, dwell = 11_000),
+                        cand("held", -60.0, dwell = 11_500),
+                    ),
+                backoff = setOf("held"),
+                config = cfg,
+            )
+        assertEquals(3_000L, wait)
+    }
+
+    @Test
+    fun msUntilDueIsNullWhenNothingWaitsOnItsDwell() {
+        val ripe = listOf(cand("a", -60.0, dwell = 12_000), cand("b", -60.0, dwell = 30_000))
+        assertNull(PromotionPolicy.msUntilDue(ripe, emptySet(), cfg))
+        assertNull(PromotionPolicy.msUntilDue(listOf(cand("weak", -81.0, dwell = 0)), emptySet(), cfg))
+        assertNull(PromotionPolicy.msUntilDue(emptyList(), emptySet(), cfg))
+    }
+
+    @Test
+    fun aCandidateWokenAtItsRipeningIsPromoted() {
+        // The wake lands when the dwell reaches the threshold, with no sighting in between: decide() must take it.
+        val wait = PromotionPolicy.msUntilDue(listOf(cand("a", -70.0, dwell = 5_000)), emptySet(), cfg)!!
+        val d =
+            PromotionPolicy.decide(
+                candidates = listOf(cand("a", -70.0, dwell = 5_000 + wait)),
+                links = emptyList(),
+                backoff = emptySet(),
+                config = cfg,
+            )
+        assertEquals(listOf("a"), d.promote)
     }
 }

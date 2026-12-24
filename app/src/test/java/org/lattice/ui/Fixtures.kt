@@ -1,11 +1,16 @@
 package org.lattice.ui
 
+import org.lattice.data.PeerDirectory
 import org.lattice.data.group.GroupEntity
 import org.lattice.data.group.GroupMembersStore
 import org.lattice.data.message.Conversations
+import org.lattice.data.message.DeliveryPlane
 import org.lattice.data.message.MessageEntity
 import org.lattice.data.peer.PeerEntity
 import org.lattice.data.reaction.ReactionEntity
+import org.lattice.identity.NamePresenter
+import org.lattice.identity.PeerLabels
+import org.lattice.moderation.ShownNames
 
 /**
  * Minimal entity builders for ViewModel/UI tests: default the noise so a test states only the fields it
@@ -25,7 +30,19 @@ fun msg(
     attachmentHash: String? = null,
     moderation: Int = MessageEntity.MODERATION_NONE,
     received: Boolean = false,
+    receivedVia: Int = DeliveryPlane.Unknown.code,
+    pendingKey: Boolean = false,
     id: String = "$conversationId#$senderId#$sentAt",
+    // A heard Meshtastic post's attribution. Set [originNode] and the row IS one — [senderId] is then the
+    // phone whose board heard it rather than its author, exactly as on a real heard row.
+    originNode: Long? = null,
+    originName: String? = null,
+    originChannel: String? = null,
+    originHops: Int? = null,
+    originSnrDeci: Int? = null,
+    originViaMqtt: Boolean = false,
+    originPeerId: String? = null,
+    originSigned: Int = MessageEntity.ORIGIN_UNSIGNED,
 ): MessageEntity =
     MessageEntity(
         id = id,
@@ -35,9 +52,19 @@ fun msg(
         body = body,
         sentAt = sentAt,
         received = received,
+        receivedVia = receivedVia,
+        pendingKey = pendingKey,
         attachmentHash = attachmentHash,
         moderation = moderation,
         kind = kind,
+        originNode = originNode,
+        originName = originName,
+        originChannel = originChannel,
+        originHops = originHops,
+        originSnrDeci = originSnrDeci,
+        originViaMqtt = originViaMqtt,
+        originPeerId = originPeerId,
+        originSigned = originSigned,
     )
 
 fun peer(
@@ -47,6 +74,9 @@ fun peer(
     pubKey: String? = null,
     verified: Boolean = false,
     updatedAt: Long = 0L,
+    capabilities: Long? = null,
+    openToChat: Boolean = false,
+    loraNode: Long? = null,
 ): PeerEntity =
     PeerEntity(
         nodeId = nodeId,
@@ -55,6 +85,9 @@ fun peer(
         pubKey = pubKey,
         verified = verified,
         updatedAt = updatedAt,
+        capabilities = capabilities,
+        openToChat = openToChat,
+        loraNode = loraNode,
     )
 
 fun group(
@@ -74,6 +107,7 @@ fun group(
         createdAt = createdAt,
         left = left,
         photoHash = photoHash,
+        photoShownHash = photoHash,
     )
 
 fun reaction(
@@ -82,3 +116,31 @@ fun reaction(
     emoji: String?,
     updatedAt: Long = 0L,
 ): ReactionEntity = ReactionEntity(messageId, reactorNodeId, emoji, updatedAt)
+
+/**
+ * A [PeerDirectory] over [peers] as `PeerRepository.observeDirectory()` would emit it, with [me] / [myName]
+ * standing in for this device (pass `me = null` to leave self out of the collision universe). [screen] is the name
+ * screen as the repository applies it while Content filtering is on (ADR 2026-11.y4pc): people's names and group names
+ * drawn through it. Null, the default, is filtering off, or a build that wires no screen: every name as stored.
+ */
+fun directoryOf(
+    peers: List<PeerEntity>,
+    me: String? = "me",
+    myName: String = "",
+    screen: ShownNames? = null,
+    // The user's nicknames (ADR 2026-12.ak69): the shown index is built with them, the public one without.
+    nicknames: Map<String, String> = emptyMap(),
+    // The user's own photos for peers by node id (ADR 2026-12.zffz): the faces this phone draws over theirs.
+    localFaces: Map<String, String> = emptyMap(),
+): PeerDirectory {
+    fun index(nicks: Map<String, String>) =
+        PeerLabels.index(
+            peers.map { it.nodeId to it.name },
+            me?.let { it to myName },
+            presenter = screen?.person ?: NamePresenter.AS_STORED,
+            groupPresenter = screen?.group ?: NamePresenter.AS_STORED,
+            nicknames = nicks,
+        )
+    val public = index(emptyMap())
+    return PeerDirectory(peers, if (nicknames.isEmpty()) public else index(nicknames), public, nicknames, localFaces)
+}

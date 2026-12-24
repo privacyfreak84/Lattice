@@ -1,0 +1,1329 @@
+{
+  "about": "Knit's custody rule (ADR 006, ADR 2026-10.7mqm, custody-carry-policy). Replay `steps` in order through one store with `limits`, each frame stored at its step's `now`. A sender's, group's or room's bucket over its quota keeps its newest by (sentAt, id), never reading holders. Then, while the live rows exceed maxRows, evict one live row: among the rows of the senders holding the most live rows, the one with the highest spread, then the smallest sentAt, then the smallest id; recount after each. A row's spread is its distinct holders, capped at spreadMax. A step's optional `carry.holders` maps frame ids to peer ids and, before the step's frame is stored, replaces the holders of each id it names (an empty list clears one); it may name the step's own frame, and it stays for later steps. When a step evicts or refuses an id, forget that id's holders. With no holders every spread is 0. Counts and evictions read live rows only (expiresAt >= now; expiresAt = sentAt + broadcastTtlMs for room chat, ttlMs otherwise). Refuse a frame with expiresAt < now, with sentAt > now + maxFutureSkewMs, or naming a group whose members + departed do not derive to its id or whose sender is not a member. Before all of those, refuse a frame whose signed bytes are longer than maxSignedBytes (the signature is not counted), and right after it a frame of type `profile` whose signed bytes are longer than maxProfileSignedBytes; a frame over both counts as the byte cap's. A frame's `bodyLength` (absent means 0) pads its chat body with that many \"x\"; a `profile` frame's payload is that same chat payload, since custody never decodes a profile's payload; `signedBytes` is the length of the encoded envelope the store is handed, which a port must reproduce before replaying the step. `kept` is whether the store holds the frame after its own write; `evicted` the live ids that write removed; `held` the live set after it. Ids and sender ids compare bytewise.",
+  "limits": {
+    "maxRows": 8,
+    "maxSignedBytes": 2048,
+    "maxProfileSignedBytes": 1024,
+    "maxPerSender": 4,
+    "maxPerGroup": 3,
+    "maxBroadcast": 3,
+    "ttlMs": 100000,
+    "broadcastTtlMs": 60000,
+    "maxFutureSkewMs": 300000,
+    "spreadMax": 3
+  },
+  "steps": [
+    {
+      "note": "alice's DMs fill her sender bucket",
+      "now": 1800000000000,
+      "frame": {
+        "id": "a1",
+        "type": "chat",
+        "senderId": "alice",
+        "recipientId": "bob",
+        "sentAt": 1799999910000
+      },
+      "signedBytes": 74,
+      "isRoomChat": false,
+      "expiresAt": 1800000010000,
+      "kept": true,
+      "evicted": [],
+      "held": [
+        "a1"
+      ]
+    },
+    {
+      "note": "alice",
+      "now": 1800000000000,
+      "frame": {
+        "id": "a2",
+        "type": "chat",
+        "senderId": "alice",
+        "recipientId": "bob",
+        "sentAt": 1799999920000
+      },
+      "signedBytes": 74,
+      "isRoomChat": false,
+      "expiresAt": 1800000020000,
+      "kept": true,
+      "evicted": [],
+      "held": [
+        "a1",
+        "a2"
+      ]
+    },
+    {
+      "note": "alice",
+      "now": 1800000000000,
+      "frame": {
+        "id": "a3",
+        "type": "chat",
+        "senderId": "alice",
+        "recipientId": "bob",
+        "sentAt": 1799999930000
+      },
+      "signedBytes": 74,
+      "isRoomChat": false,
+      "expiresAt": 1800000030000,
+      "kept": true,
+      "evicted": [],
+      "held": [
+        "a1",
+        "a2",
+        "a3"
+      ]
+    },
+    {
+      "note": "alice: her bucket is full at 4",
+      "now": 1800000000000,
+      "frame": {
+        "id": "a4",
+        "type": "chat",
+        "senderId": "alice",
+        "recipientId": "bob",
+        "sentAt": 1799999940000
+      },
+      "signedBytes": 74,
+      "isRoomChat": false,
+      "expiresAt": 1800000040000,
+      "kept": true,
+      "evicted": [],
+      "held": [
+        "a1",
+        "a2",
+        "a3",
+        "a4"
+      ]
+    },
+    {
+      "note": "sender quota: alice keeps her newest 4, a1 goes",
+      "now": 1800000000000,
+      "frame": {
+        "id": "a5",
+        "type": "chat",
+        "senderId": "alice",
+        "recipientId": "bob",
+        "sentAt": 1799999950000
+      },
+      "signedBytes": 74,
+      "isRoomChat": false,
+      "expiresAt": 1800000050000,
+      "kept": true,
+      "evicted": [
+        "a1"
+      ],
+      "held": [
+        "a2",
+        "a3",
+        "a4",
+        "a5"
+      ]
+    },
+    {
+      "note": "older than alice's newest 4: evicted by its own write, kept=false",
+      "now": 1800000000000,
+      "frame": {
+        "id": "a0",
+        "type": "chat",
+        "senderId": "alice",
+        "recipientId": "bob",
+        "sentAt": 1799999905000
+      },
+      "signedBytes": 74,
+      "isRoomChat": false,
+      "expiresAt": 1800000005000,
+      "kept": false,
+      "evicted": [],
+      "held": [
+        "a2",
+        "a3",
+        "a4",
+        "a5"
+      ]
+    },
+    {
+      "note": "room posts",
+      "now": 1800000000000,
+      "frame": {
+        "id": "r1",
+        "type": "chat",
+        "senderId": "bob",
+        "sentAt": 1799999960000
+      },
+      "signedBytes": 56,
+      "isRoomChat": true,
+      "expiresAt": 1800000020000,
+      "kept": true,
+      "evicted": [],
+      "held": [
+        "a2",
+        "a3",
+        "a4",
+        "a5",
+        "r1"
+      ]
+    },
+    {
+      "note": "room",
+      "now": 1800000000000,
+      "frame": {
+        "id": "r2",
+        "type": "chat",
+        "senderId": "carol",
+        "sentAt": 1799999961000
+      },
+      "signedBytes": 58,
+      "isRoomChat": true,
+      "expiresAt": 1800000021000,
+      "kept": true,
+      "evicted": [],
+      "held": [
+        "a2",
+        "a3",
+        "a4",
+        "a5",
+        "r1",
+        "r2"
+      ]
+    },
+    {
+      "note": "room: full at 3",
+      "now": 1800000000000,
+      "frame": {
+        "id": "r3",
+        "type": "chat",
+        "senderId": "bob",
+        "sentAt": 1799999962000
+      },
+      "signedBytes": 56,
+      "isRoomChat": true,
+      "expiresAt": 1800000022000,
+      "kept": true,
+      "evicted": [],
+      "held": [
+        "a2",
+        "a3",
+        "a4",
+        "a5",
+        "r1",
+        "r2",
+        "r3"
+      ]
+    },
+    {
+      "note": "room quota keeps the newest 3 whoever wrote them: r1 goes though bob holds two",
+      "now": 1800000000000,
+      "frame": {
+        "id": "r4",
+        "type": "chat",
+        "senderId": "dave",
+        "sentAt": 1799999963000
+      },
+      "signedBytes": 57,
+      "isRoomChat": true,
+      "expiresAt": 1800000023000,
+      "kept": true,
+      "evicted": [
+        "r1"
+      ],
+      "held": [
+        "a2",
+        "a3",
+        "a4",
+        "a5",
+        "r2",
+        "r3",
+        "r4"
+      ]
+    },
+    {
+      "note": "a group frame counts in alice's sender bucket too: she holds 5, a2 goes",
+      "now": 1800000000000,
+      "frame": {
+        "id": "g1",
+        "type": "chat",
+        "senderId": "alice",
+        "group": {
+          "id": "g-0fcb434512afea55af84f0a5",
+          "members": [
+            "alice",
+            "bob",
+            "carol"
+          ]
+        },
+        "sentAt": 1799999970000
+      },
+      "signedBytes": 137,
+      "isRoomChat": false,
+      "expiresAt": 1800000070000,
+      "kept": true,
+      "evicted": [
+        "a2"
+      ],
+      "held": [
+        "a3",
+        "a4",
+        "a5",
+        "g1",
+        "r2",
+        "r3",
+        "r4"
+      ]
+    },
+    {
+      "note": "a frame naming bob as departed derives and is carried; the store is at its cap of 8",
+      "now": 1800000000000,
+      "frame": {
+        "id": "g2",
+        "type": "chat",
+        "senderId": "carol",
+        "group": {
+          "id": "g-0fcb434512afea55af84f0a5",
+          "members": [
+            "alice",
+            "carol"
+          ],
+          "departed": [
+            "bob"
+          ]
+        },
+        "sentAt": 1799999971000
+      },
+      "signedBytes": 147,
+      "isRoomChat": false,
+      "expiresAt": 1800000071000,
+      "kept": true,
+      "evicted": [],
+      "held": [
+        "a3",
+        "a4",
+        "a5",
+        "g1",
+        "g2",
+        "r2",
+        "r3",
+        "r4"
+      ]
+    },
+    {
+      "note": "over the cap: alice holds the most (4) and her oldest, a3, goes",
+      "now": 1800000000000,
+      "frame": {
+        "id": "g3",
+        "type": "chat",
+        "senderId": "bob",
+        "group": {
+          "id": "g-0fcb434512afea55af84f0a5",
+          "members": [
+            "alice",
+            "bob",
+            "carol"
+          ]
+        },
+        "sentAt": 1799999972000
+      },
+      "signedBytes": 135,
+      "isRoomChat": false,
+      "expiresAt": 1800000072000,
+      "kept": true,
+      "evicted": [
+        "a3"
+      ],
+      "held": [
+        "a4",
+        "a5",
+        "g1",
+        "g2",
+        "g3",
+        "r2",
+        "r3",
+        "r4"
+      ]
+    },
+    {
+      "note": "group quota keeps the group's newest 3: g1 goes",
+      "now": 1800000000000,
+      "frame": {
+        "id": "g4",
+        "type": "chat",
+        "senderId": "carol",
+        "group": {
+          "id": "g-0fcb434512afea55af84f0a5",
+          "members": [
+            "alice",
+            "bob",
+            "carol"
+          ]
+        },
+        "sentAt": 1799999973000
+      },
+      "signedBytes": 137,
+      "isRoomChat": false,
+      "expiresAt": 1800000073000,
+      "kept": true,
+      "evicted": [
+        "g1"
+      ],
+      "held": [
+        "a4",
+        "a5",
+        "g2",
+        "g3",
+        "g4",
+        "r2",
+        "r3",
+        "r4"
+      ]
+    },
+    {
+      "note": "group gate: a sender outside the roster, refused",
+      "now": 1800000000000,
+      "frame": {
+        "id": "x1",
+        "type": "chat",
+        "senderId": "mallory",
+        "group": {
+          "id": "g-0fcb434512afea55af84f0a5",
+          "members": [
+            "alice",
+            "bob",
+            "carol"
+          ]
+        },
+        "sentAt": 1799999974000
+      },
+      "signedBytes": 139,
+      "isRoomChat": false,
+      "expiresAt": 1800000074000,
+      "kept": false,
+      "evicted": [],
+      "held": [
+        "a4",
+        "a5",
+        "g2",
+        "g3",
+        "g4",
+        "r2",
+        "r3",
+        "r4"
+      ]
+    },
+    {
+      "note": "group gate: a roster that does not derive to the id, refused",
+      "now": 1800000000000,
+      "frame": {
+        "id": "x2",
+        "type": "chat",
+        "senderId": "mallory",
+        "group": {
+          "id": "g-0fcb434512afea55af84f0a5",
+          "members": [
+            "alice",
+            "bob",
+            "carol",
+            "mallory"
+          ]
+        },
+        "sentAt": 1799999974000
+      },
+      "signedBytes": 147,
+      "isRoomChat": false,
+      "expiresAt": 1800000074000,
+      "kept": false,
+      "evicted": [],
+      "held": [
+        "a4",
+        "a5",
+        "g2",
+        "g3",
+        "g4",
+        "r2",
+        "r3",
+        "r4"
+      ]
+    },
+    {
+      "note": "group gate: a pre-2.3.0 roster after a departure, refused",
+      "now": 1800000000000,
+      "frame": {
+        "id": "x3",
+        "type": "chat",
+        "senderId": "alice",
+        "group": {
+          "id": "g-0fcb434512afea55af84f0a5",
+          "members": [
+            "alice",
+            "carol"
+          ]
+        },
+        "sentAt": 1799999974000
+      },
+      "signedBytes": 133,
+      "isRoomChat": false,
+      "expiresAt": 1800000074000,
+      "kept": false,
+      "evicted": [],
+      "held": [
+        "a4",
+        "a5",
+        "g2",
+        "g3",
+        "g4",
+        "r2",
+        "r3",
+        "r4"
+      ]
+    },
+    {
+      "note": "over the cap: carol holds the most (a room post, two group frames), r2 goes",
+      "now": 1800000000000,
+      "frame": {
+        "id": "e2",
+        "type": "chat",
+        "senderId": "erin",
+        "recipientId": "bob",
+        "sentAt": 1799999980000
+      },
+      "signedBytes": 73,
+      "isRoomChat": false,
+      "expiresAt": 1800000080000,
+      "kept": true,
+      "evicted": [
+        "r2"
+      ],
+      "held": [
+        "a4",
+        "a5",
+        "e2",
+        "g2",
+        "g3",
+        "g4",
+        "r3",
+        "r4"
+      ]
+    },
+    {
+      "note": "alice, bob, carol and erin hold two each: alice's oldest frame is the oldest, a4 goes",
+      "now": 1800000000000,
+      "frame": {
+        "id": "e1",
+        "type": "chat",
+        "senderId": "erin",
+        "recipientId": "bob",
+        "sentAt": 1799999980000
+      },
+      "signedBytes": 73,
+      "isRoomChat": false,
+      "expiresAt": 1800000080000,
+      "kept": true,
+      "evicted": [
+        "a4"
+      ],
+      "held": [
+        "a5",
+        "e1",
+        "e2",
+        "g2",
+        "g3",
+        "g4",
+        "r3",
+        "r4"
+      ]
+    },
+    {
+      "note": "bob, carol and erin hold two each: bob's r3 is the oldest of their frames",
+      "now": 1800000000000,
+      "frame": {
+        "id": "f1",
+        "type": "chat",
+        "senderId": "frank",
+        "recipientId": "bob",
+        "sentAt": 1799999980000
+      },
+      "signedBytes": 74,
+      "isRoomChat": false,
+      "expiresAt": 1800000080000,
+      "kept": true,
+      "evicted": [
+        "r3"
+      ],
+      "held": [
+        "a5",
+        "e1",
+        "e2",
+        "f1",
+        "g2",
+        "g3",
+        "g4",
+        "r4"
+      ]
+    },
+    {
+      "note": "dead on arrival: past its frame-global expiry, refused",
+      "now": 1800000000000,
+      "frame": {
+        "id": "z1",
+        "type": "chat",
+        "senderId": "zed",
+        "recipientId": "bob",
+        "sentAt": 1799999899999
+      },
+      "signedBytes": 72,
+      "isRoomChat": false,
+      "expiresAt": 1799999999999,
+      "kept": false,
+      "evicted": [],
+      "held": [
+        "a5",
+        "e1",
+        "e2",
+        "f1",
+        "g2",
+        "g3",
+        "g4",
+        "r4"
+      ]
+    },
+    {
+      "note": "past the future window, refused",
+      "now": 1800000000000,
+      "frame": {
+        "id": "z2",
+        "type": "chat",
+        "senderId": "zed",
+        "recipientId": "bob",
+        "sentAt": 1800000300001
+      },
+      "signedBytes": 72,
+      "isRoomChat": false,
+      "expiresAt": 1800000400001,
+      "kept": false,
+      "evicted": [],
+      "held": [
+        "a5",
+        "e1",
+        "e2",
+        "f1",
+        "g2",
+        "g3",
+        "g4",
+        "r4"
+      ]
+    },
+    {
+      "note": "at the window's edge, stored; carol's oldest is older than erin's, g2 goes",
+      "now": 1800000000000,
+      "frame": {
+        "id": "z3",
+        "type": "chat",
+        "senderId": "zed",
+        "recipientId": "bob",
+        "sentAt": 1800000300000
+      },
+      "signedBytes": 72,
+      "isRoomChat": false,
+      "expiresAt": 1800000400000,
+      "kept": true,
+      "evicted": [
+        "g2"
+      ],
+      "held": [
+        "a5",
+        "e1",
+        "e2",
+        "f1",
+        "g3",
+        "g4",
+        "r4",
+        "z3"
+      ]
+    },
+    {
+      "note": "r4 has expired: 7 live rows, so h1 fits under the cap and nothing goes",
+      "now": 1800000045000,
+      "frame": {
+        "id": "h1",
+        "type": "chat",
+        "senderId": "heidi",
+        "recipientId": "bob",
+        "sentAt": 1800000044000
+      },
+      "signedBytes": 74,
+      "isRoomChat": false,
+      "expiresAt": 1800000144000,
+      "kept": true,
+      "evicted": [],
+      "held": [
+        "a5",
+        "e1",
+        "e2",
+        "f1",
+        "g3",
+        "g4",
+        "h1",
+        "z3"
+      ]
+    },
+    {
+      "note": "a flood at the window's edge: erin holds the most, two at one sentAt, the lower id goes",
+      "now": 1800000045000,
+      "frame": {
+        "id": "s1",
+        "type": "chat",
+        "senderId": "sybil",
+        "recipientId": "bob",
+        "sentAt": 1800000344997
+      },
+      "signedBytes": 74,
+      "isRoomChat": false,
+      "expiresAt": 1800000444997,
+      "kept": true,
+      "evicted": [
+        "e1"
+      ],
+      "held": [
+        "a5",
+        "e2",
+        "f1",
+        "g3",
+        "g4",
+        "h1",
+        "s1",
+        "z3"
+      ]
+    },
+    {
+      "note": "the flood's bucket is now the largest and pays for the cap: s1 goes",
+      "now": 1800000045000,
+      "frame": {
+        "id": "s2",
+        "type": "chat",
+        "senderId": "sybil",
+        "recipientId": "bob",
+        "sentAt": 1800000344998
+      },
+      "signedBytes": 74,
+      "isRoomChat": false,
+      "expiresAt": 1800000444998,
+      "kept": true,
+      "evicted": [
+        "s1"
+      ],
+      "held": [
+        "a5",
+        "e2",
+        "f1",
+        "g3",
+        "g4",
+        "h1",
+        "s2",
+        "z3"
+      ]
+    },
+    {
+      "note": "and again: s2 goes, the honest frames stay",
+      "now": 1800000045000,
+      "frame": {
+        "id": "s3",
+        "type": "chat",
+        "senderId": "sybil",
+        "recipientId": "bob",
+        "sentAt": 1800000344999
+      },
+      "signedBytes": 74,
+      "isRoomChat": false,
+      "expiresAt": 1800000444999,
+      "kept": true,
+      "evicted": [
+        "s2"
+      ],
+      "held": [
+        "a5",
+        "e2",
+        "f1",
+        "g3",
+        "g4",
+        "h1",
+        "s3",
+        "z3"
+      ]
+    },
+    {
+      "note": "byte cap: signed of exactly maxSignedBytes is kept; the full store evicts for it as for any frame, everyone holds one and alice's a5 is oldest",
+      "now": 1800000045000,
+      "frame": {
+        "id": "w1",
+        "type": "chat",
+        "senderId": "walt",
+        "recipientId": "bob",
+        "sentAt": 1800000044500,
+        "bodyLength": 1965
+      },
+      "signedBytes": 2048,
+      "isRoomChat": false,
+      "expiresAt": 1800000144500,
+      "kept": true,
+      "evicted": [
+        "a5"
+      ],
+      "held": [
+        "e2",
+        "f1",
+        "g3",
+        "g4",
+        "h1",
+        "s3",
+        "w1",
+        "z3"
+      ]
+    },
+    {
+      "note": "byte cap: one byte over is refused, and nothing is evicted to make room",
+      "now": 1800000045000,
+      "frame": {
+        "id": "w2",
+        "type": "chat",
+        "senderId": "walt",
+        "recipientId": "bob",
+        "sentAt": 1800000044600,
+        "bodyLength": 1966
+      },
+      "signedBytes": 2049,
+      "isRoomChat": false,
+      "expiresAt": 1800000144600,
+      "kept": false,
+      "evicted": [],
+      "held": [
+        "e2",
+        "f1",
+        "g3",
+        "g4",
+        "h1",
+        "s3",
+        "w1",
+        "z3"
+      ]
+    },
+    {
+      "note": "byte cap: oversize and a roster that does not derive, refused, nothing evicted",
+      "now": 1800000045000,
+      "frame": {
+        "id": "w3",
+        "type": "chat",
+        "senderId": "mallory",
+        "group": {
+          "id": "g-0fcb434512afea55af84f0a5",
+          "members": [
+            "alice",
+            "bob",
+            "carol",
+            "mallory"
+          ]
+        },
+        "sentAt": 1800000044700,
+        "bodyLength": 1892
+      },
+      "signedBytes": 2049,
+      "isRoomChat": false,
+      "expiresAt": 1800000144700,
+      "kept": false,
+      "evicted": [],
+      "held": [
+        "e2",
+        "f1",
+        "g3",
+        "g4",
+        "h1",
+        "s3",
+        "w1",
+        "z3"
+      ]
+    },
+    {
+      "note": "profile cap: a profile of exactly maxProfileSignedBytes is kept; the full store evicts for it as for any frame",
+      "now": 1800000045000,
+      "frame": {
+        "id": "p1",
+        "type": "profile",
+        "senderId": "pat",
+        "sentAt": 1800000044800,
+        "bodyLength": 955
+      },
+      "signedBytes": 1024,
+      "isRoomChat": false,
+      "expiresAt": 1800000144800,
+      "kept": true,
+      "evicted": [
+        "g3"
+      ],
+      "held": [
+        "e2",
+        "f1",
+        "g4",
+        "h1",
+        "p1",
+        "s3",
+        "w1",
+        "z3"
+      ]
+    },
+    {
+      "note": "profile cap: a profile one byte over is refused, and nothing is evicted to make room",
+      "now": 1800000045000,
+      "frame": {
+        "id": "p2",
+        "type": "profile",
+        "senderId": "pat",
+        "sentAt": 1800000044900,
+        "bodyLength": 956
+      },
+      "signedBytes": 1025,
+      "isRoomChat": false,
+      "expiresAt": 1800000144900,
+      "kept": false,
+      "evicted": [],
+      "held": [
+        "e2",
+        "f1",
+        "g4",
+        "h1",
+        "p1",
+        "s3",
+        "w1",
+        "z3"
+      ]
+    },
+    {
+      "note": "profile cap: a chat frame of that same size is kept, since the cap is the profile type's alone",
+      "now": 1800000045000,
+      "frame": {
+        "id": "w4",
+        "type": "chat",
+        "senderId": "walt",
+        "recipientId": "bob",
+        "sentAt": 1800000044950,
+        "bodyLength": 942
+      },
+      "signedBytes": 1025,
+      "isRoomChat": false,
+      "expiresAt": 1800000144950,
+      "kept": true,
+      "evicted": [
+        "w1"
+      ],
+      "held": [
+        "e2",
+        "f1",
+        "g4",
+        "h1",
+        "p1",
+        "s3",
+        "w4",
+        "z3"
+      ]
+    },
+    {
+      "note": "spread: erin's bucket is the largest, and e2, held by one peer, goes before the older e3, held by none",
+      "now": 1800000045000,
+      "carry": {
+        "holders": {
+          "e2": [
+            "n1"
+          ]
+        }
+      },
+      "frame": {
+        "id": "e3",
+        "type": "chat",
+        "senderId": "erin",
+        "recipientId": "bob",
+        "sentAt": 1799999970000
+      },
+      "signedBytes": 73,
+      "isRoomChat": false,
+      "expiresAt": 1800000070000,
+      "kept": true,
+      "evicted": [
+        "e2"
+      ],
+      "held": [
+        "e3",
+        "f1",
+        "g4",
+        "h1",
+        "p1",
+        "s3",
+        "w4",
+        "z3"
+      ]
+    },
+    {
+      "note": "spread is capped at spreadMax: f2's four holders tie with f1's three, so the older f1 goes",
+      "now": 1800000045000,
+      "carry": {
+        "holders": {
+          "f1": [
+            "n1",
+            "n2",
+            "n3"
+          ],
+          "f2": [
+            "n1",
+            "n2",
+            "n3",
+            "n4"
+          ]
+        }
+      },
+      "frame": {
+        "id": "f2",
+        "type": "chat",
+        "senderId": "frank",
+        "recipientId": "bob",
+        "sentAt": 1800000044200
+      },
+      "signedBytes": 74,
+      "isRoomChat": false,
+      "expiresAt": 1800000144200,
+      "kept": true,
+      "evicted": [
+        "f1"
+      ],
+      "held": [
+        "e3",
+        "f2",
+        "g4",
+        "h1",
+        "p1",
+        "s3",
+        "w4",
+        "z3"
+      ]
+    },
+    {
+      "note": "key 1 first: heidi's h1 goes, and frank's fully spread f2 in a smaller bucket stays",
+      "now": 1800000045000,
+      "frame": {
+        "id": "h2",
+        "type": "chat",
+        "senderId": "heidi",
+        "recipientId": "bob",
+        "sentAt": 1800000044300
+      },
+      "signedBytes": 74,
+      "isRoomChat": false,
+      "expiresAt": 1800000144300,
+      "kept": true,
+      "evicted": [
+        "h1"
+      ],
+      "held": [
+        "e3",
+        "f2",
+        "g4",
+        "h2",
+        "p1",
+        "s3",
+        "w4",
+        "z3"
+      ]
+    },
+    {
+      "note": "setup: e3 has expired, so h3 fits under the cap and heidi holds two",
+      "now": 1800000071000,
+      "frame": {
+        "id": "h3",
+        "type": "chat",
+        "senderId": "heidi",
+        "recipientId": "bob",
+        "sentAt": 1800000070500
+      },
+      "signedBytes": 74,
+      "isRoomChat": false,
+      "expiresAt": 1800000170500,
+      "kept": true,
+      "evicted": [],
+      "held": [
+        "f2",
+        "g4",
+        "h2",
+        "h3",
+        "p1",
+        "s3",
+        "w4",
+        "z3"
+      ]
+    },
+    {
+      "note": "heidi and walt tie for largest; spread picks walt's bucket and w4 goes, not heidi's older h2",
+      "now": 1800000071000,
+      "carry": {
+        "holders": {
+          "w4": [
+            "n1"
+          ]
+        }
+      },
+      "frame": {
+        "id": "w5",
+        "type": "chat",
+        "senderId": "walt",
+        "recipientId": "bob",
+        "sentAt": 1800000070600
+      },
+      "signedBytes": 73,
+      "isRoomChat": false,
+      "expiresAt": 1800000170600,
+      "kept": true,
+      "evicted": [
+        "w4"
+      ],
+      "held": [
+        "f2",
+        "g4",
+        "h2",
+        "h3",
+        "p1",
+        "s3",
+        "w5",
+        "z3"
+      ]
+    },
+    {
+      "note": "a newcomer naming its source ties with the rows that peer holds; it is the oldest of them, evicted by its own write",
+      "now": 1800000071000,
+      "carry": {
+        "holders": {
+          "h0": [
+            "nina"
+          ],
+          "h2": [
+            "nina"
+          ],
+          "h3": [
+            "nina"
+          ]
+        }
+      },
+      "frame": {
+        "id": "h0",
+        "type": "chat",
+        "senderId": "heidi",
+        "recipientId": "bob",
+        "sentAt": 1800000044000
+      },
+      "signedBytes": 74,
+      "isRoomChat": false,
+      "expiresAt": 1800000144000,
+      "kept": false,
+      "evicted": [],
+      "held": [
+        "f2",
+        "g4",
+        "h2",
+        "h3",
+        "p1",
+        "s3",
+        "w5",
+        "z3"
+      ]
+    },
+    {
+      "note": "below the cap (f2, g4, h2 and p1 have expired), a step with holders set evicts nothing",
+      "now": 1800000145000,
+      "carry": {
+        "holders": {
+          "w6": [
+            "n1",
+            "n2",
+            "n3"
+          ]
+        }
+      },
+      "frame": {
+        "id": "w6",
+        "type": "chat",
+        "senderId": "walt",
+        "recipientId": "bob",
+        "sentAt": 1800000144000
+      },
+      "signedBytes": 73,
+      "isRoomChat": false,
+      "expiresAt": 1800000244000,
+      "kept": true,
+      "evicted": [],
+      "held": [
+        "h3",
+        "s3",
+        "w5",
+        "w6",
+        "z3"
+      ]
+    },
+    {
+      "note": "setup: walt's bucket fills, below the cap",
+      "now": 1800000145000,
+      "frame": {
+        "id": "w7",
+        "type": "chat",
+        "senderId": "walt",
+        "recipientId": "bob",
+        "sentAt": 1800000144100
+      },
+      "signedBytes": 73,
+      "isRoomChat": false,
+      "expiresAt": 1800000244100,
+      "kept": true,
+      "evicted": [],
+      "held": [
+        "h3",
+        "s3",
+        "w5",
+        "w6",
+        "w7",
+        "z3"
+      ]
+    },
+    {
+      "note": "setup: walt's bucket is full at 4",
+      "now": 1800000145000,
+      "frame": {
+        "id": "w8",
+        "type": "chat",
+        "senderId": "walt",
+        "recipientId": "bob",
+        "sentAt": 1800000144200
+      },
+      "signedBytes": 73,
+      "isRoomChat": false,
+      "expiresAt": 1800000244200,
+      "kept": true,
+      "evicted": [],
+      "held": [
+        "h3",
+        "s3",
+        "w5",
+        "w6",
+        "w7",
+        "w8",
+        "z3"
+      ]
+    },
+    {
+      "note": "sender quota ignores carry: walt keeps his newest 4, and the oldest, w5, goes though w6 has more holders",
+      "now": 1800000145000,
+      "frame": {
+        "id": "w9",
+        "type": "chat",
+        "senderId": "walt",
+        "recipientId": "bob",
+        "sentAt": 1800000144300
+      },
+      "signedBytes": 73,
+      "isRoomChat": false,
+      "expiresAt": 1800000244300,
+      "kept": true,
+      "evicted": [
+        "w5"
+      ],
+      "held": [
+        "h3",
+        "s3",
+        "w6",
+        "w7",
+        "w8",
+        "w9",
+        "z3"
+      ]
+    },
+    {
+      "note": "setup: the store is at its cap of 8 again",
+      "now": 1800000145000,
+      "frame": {
+        "id": "x1",
+        "type": "chat",
+        "senderId": "xena",
+        "recipientId": "bob",
+        "sentAt": 1800000144400
+      },
+      "signedBytes": 73,
+      "isRoomChat": false,
+      "expiresAt": 1800000244400,
+      "kept": true,
+      "evicted": [],
+      "held": [
+        "h3",
+        "s3",
+        "w6",
+        "w7",
+        "w8",
+        "w9",
+        "x1",
+        "z3"
+      ]
+    },
+    {
+      "note": "setup: walt's bucket is the largest, and w6, held by three, goes before w9, held by one",
+      "now": 1800000145000,
+      "carry": {
+        "holders": {
+          "w9": [
+            "n1"
+          ]
+        }
+      },
+      "frame": {
+        "id": "y1",
+        "type": "chat",
+        "senderId": "yan",
+        "recipientId": "bob",
+        "sentAt": 1800000144500
+      },
+      "signedBytes": 72,
+      "isRoomChat": false,
+      "expiresAt": 1800000244500,
+      "kept": true,
+      "evicted": [
+        "w6"
+      ],
+      "held": [
+        "h3",
+        "s3",
+        "w7",
+        "w8",
+        "w9",
+        "x1",
+        "y1",
+        "z3"
+      ]
+    },
+    {
+      "note": "holders die with their row: w6 returns with none, since its eviction forgot them, so w9, held by one, goes",
+      "now": 1800000145000,
+      "frame": {
+        "id": "w6",
+        "type": "chat",
+        "senderId": "walt",
+        "recipientId": "bob",
+        "sentAt": 1800000144000
+      },
+      "signedBytes": 73,
+      "isRoomChat": false,
+      "expiresAt": 1800000244000,
+      "kept": true,
+      "evicted": [
+        "w9"
+      ],
+      "held": [
+        "h3",
+        "s3",
+        "w6",
+        "w7",
+        "w8",
+        "x1",
+        "y1",
+        "z3"
+      ]
+    }
+  ]
+}

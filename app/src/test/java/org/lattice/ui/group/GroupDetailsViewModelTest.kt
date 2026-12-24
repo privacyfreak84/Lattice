@@ -1,6 +1,11 @@
+@file:OptIn(ExperimentalCoroutinesApi::class) // UnconfinedTestDispatcher / setMain / advanceUntilIdle are experimental kotlinx APIs
+
 package org.lattice.ui.group
 
 import android.content.Context
+import android.graphics.Bitmap
+import android.net.Uri
+import androidx.compose.ui.geometry.Offset
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import io.mockk.coEvery
@@ -8,7 +13,9 @@ import io.mockk.coVerify
 import io.mockk.every
 import io.mockk.mockk
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.advanceUntilIdle
@@ -18,6 +25,7 @@ import kotlinx.coroutines.test.setMain
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -26,19 +34,27 @@ import org.lattice.data.AvatarStore
 import org.lattice.data.BlobRepository
 import org.lattice.data.GroupRepository
 import org.lattice.data.PeerRepository
+import org.lattice.data.draft.DraftRepository
 import org.lattice.data.group.GroupEntity
+import org.lattice.data.message.GroupFace
 import org.lattice.data.peer.PeerEntity
+import org.lattice.data.settings.ChatMutes
+import org.lattice.data.settings.FakeChatMutes
 import org.lattice.identity.Identity
 import org.lattice.mesh.FakeMeshController
 import org.lattice.mesh.Peer
+import org.lattice.notifications.MuteFor
+import org.lattice.ui.directoryOf
 import org.lattice.ui.group
 import org.lattice.ui.peer
+import org.lattice.ui.util.CropRect
 
 @RunWith(AndroidJUnit4::class)
 class GroupDetailsViewModelTest {
     private val groupId = "g-1"
     private val context = ApplicationProvider.getApplicationContext<Context>()
     private val groups = mockk<GroupRepository>(relaxed = true)
+    private val drafts = mockk<DraftRepository>(relaxed = true)
     private val peers = mockk<PeerRepository>(relaxed = true)
     private val mesh = FakeMeshController()
     private val avatars = mockk<AvatarStore>(relaxed = true)
@@ -53,7 +69,7 @@ class GroupDetailsViewModelTest {
         Dispatchers.setMain(UnconfinedTestDispatcher())
         coEvery { identity.nodeId() } returns "me"
         every { groups.observeGroup(groupId) } returns groupFlow
-        every { peers.observePeers() } returns peersFlow
+        every { peers.observeDirectory() } returns peersFlow.map { directoryOf(it) }
     }
 
     @After
@@ -61,7 +77,8 @@ class GroupDetailsViewModelTest {
         Dispatchers.resetMain()
     }
 
-    private fun vm() = GroupDetailsViewModel(groupId, groups, peers, mesh, avatars, blobs, identity, context)
+    private fun vm(mutes: ChatMutes? = null) =
+        GroupDetailsViewModel(groupId, groups, drafts, peers, mesh, avatars, blobs, identity, context, mutes = mutes)
 
     @Test
     fun rosterOrdersSelfFirstThenOnlineThenAlphabetical() =
@@ -83,6 +100,21 @@ class GroupDetailsViewModelTest {
                     .first()
                     .isSelf,
             )
+        }
+
+    @Test
+    fun headerFacesFollowNodeIdNotPresenceAndLeaveSelfOut() =
+        runTest {
+            val vm = vm()
+            backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) { vm.state.collect {} }
+            peersFlow.value = listOf(peer("z", name = "Zed", avatarHash = "hz"), peer("a", name = "Alice"))
+            groupFlow.value = group(groupId = groupId, members = listOf("me", "z", "a"), name = "Trip")
+            mesh.neighbors.value = setOf(Peer("z")) // Zed is online, so the list puts him first
+            advanceUntilIdle()
+
+            val state = vm.state.value
+            assertEquals(listOf("me", "z", "a"), state.members.map { it.nodeId })
+            assertEquals(listOf(GroupFace("a", "Alice", null), GroupFace("z", "Zed", "hz")), state.faces)
         }
 
     @Test
@@ -127,6 +159,27 @@ class GroupDetailsViewModelTest {
             assertEquals("New Name", mesh.sentGroupUpdates.single().name)
         }
 
+    /** A group photo the explicit-image screen refused changes nothing, sends nothing, and says so (ADR 2026-10.9rh6). */
+    @Test
+    fun aRefusedGroupPhotoChangesNothingAndIsSignalled() =
+        runTest {
+            coEvery { groups.find(groupId) } returns group(groupId = groupId, members = listOf("me", "a"))
+            coEvery { avatars.loadForCrop(any()) } returns Bitmap.createBitmap(400, 400, Bitmap.Config.ARGB_8888)
+            coEvery { avatars.saveOwnAvatar(any(), any<CropRect>()) } returns null
+            val vm = vm()
+            val refusals = mutableListOf<Unit>()
+            backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) { vm.photoRefused.collect { refusals += it } }
+
+            vm.pickGroupPhoto(mockk<Uri>())
+            advanceUntilIdle()
+            vm.confirmGroupPhoto(scale = 1f, offset = Offset.Zero, diameter = 200f)
+            advanceUntilIdle()
+
+            assertEquals(1, refusals.size)
+            coVerify(exactly = 0) { groups.upsert(any()) }
+            assertTrue(mesh.sentGroupUpdates.isEmpty())
+        }
+
     @Test
     fun leaveSendsLeaveTombstonesAndSignalsLeft() =
         runTest {
@@ -140,5 +193,26 @@ class GroupDetailsViewModelTest {
             assertEquals(listOf(groupId), mesh.sentGroupLeaves)
             coVerify { groups.leave(groupId) }
             assertEquals(1, lefts.size)
+        }
+
+    @Test
+    fun theGroupsMuteIsShownChangedAndGoesWhenTheGroupIsLeft() =
+        runTest {
+            // Always, never a timed span: a live timed mute re-checks the wall clock every minute, which the virtual
+            // one never moves, so `advanceUntilIdle` would never come back. `ChatMuteTest` pins the lapse.
+            val mutes = FakeChatMutes(mapOf("g-other" to ChatMutes.ALWAYS))
+            val vm = vm(mutes)
+            backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) { vm.mutedUntil.collect {} }
+            assertTrue(vm.canMute)
+            assertNull(vm.mutedUntil.value)
+
+            vm.mute(MuteFor.ALWAYS)
+            advanceUntilIdle()
+            assertEquals(ChatMutes.ALWAYS, vm.mutedUntil.value)
+
+            vm.leaveGroup()
+            advanceUntilIdle()
+            assertEquals("only the left group's mute goes", mapOf("g-other" to ChatMutes.ALWAYS), mutes.state.value)
+            assertNull(vm.mutedUntil.value)
         }
 }

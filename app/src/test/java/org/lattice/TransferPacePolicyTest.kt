@@ -4,6 +4,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.lattice.mesh.link.PaceConfig
+import org.lattice.mesh.link.PaceWindow
 import org.lattice.mesh.link.TransferPacePolicy
 
 /** Unit tests for [TransferPacePolicy] — the pure average-feed-rate limiter for a file streamed over a link. */
@@ -48,5 +49,70 @@ class TransferPacePolicyTest {
         val cfg = PaceConfig(bytesPerSec = 28 * 1024)
         val wait = TransferPacePolicy.delayMs(bytesSent = 200L * 1024, elapsedMs = 0, config = cfg)
         assertTrue("≈7.15 s hold for a fully-buffered 200 KB feed, was $wait ms", wait in 7000..7500)
+    }
+
+    @Test
+    fun aCodedLinksPaceHoldsEachTwoKibChunkForTwoSeconds() {
+        // #114: a Coded S=8 link drains ~1 KB/s at the edge, so its feed runs at 1 KiB/s in 2 KiB chunks.
+        val coded = PaceConfig(bytesPerSec = 1024, chunkBytes = 2048)
+        val window = PaceWindow(coded, startedAt = 0)
+        assertEquals(2000, window.fed(2048, now = 0))
+        assertEquals(2000, window.fed(2048, now = 2000)) // 4 KiB owes 4 s; 2 s are spent
+    }
+
+    @Test
+    fun aPaceChangeMidTransferRestartsTheWindow() {
+        // 112 KiB fed at 28 KiB/s in no time owes 4 s. The link steps to Coded: the next chunk is charged at the
+        // Coded rate from the step, not on top of the old window's debt.
+        val fast = PaceConfig(bytesPerSec = 28 * 1024)
+        val coded = PaceConfig(bytesPerSec = 1024, chunkBytes = 2048)
+        val window = PaceWindow(fast, startedAt = 0)
+        assertEquals(4000, window.fed(112 * 1024, now = 0))
+        window.rebase(coded, now = 4000)
+        assertEquals(2000, window.fed(2048, now = 4000))
+    }
+
+    @Test
+    fun aSplitChangeChargesTheNextChunkAtTheNewShare() {
+        // #117: a 16 KiB chunk at the whole 8 KiB/s budget owes 2 s, served before the next chunk. Two more feeds start:
+        // the next 5460 B chunk is charged at the third share from there, 2 s again, not at the old rate.
+        val alone = PaceConfig(bytesPerSec = 8192, chunkBytes = 16384)
+        val third = PaceConfig(bytesPerSec = 2730, chunkBytes = 5460)
+        val window = PaceWindow(alone, startedAt = 0)
+        assertEquals(2000, window.fed(16384, now = 0))
+        window.rebase(third, now = 2000)
+        assertEquals(2000, window.fed(5460, now = 2000))
+    }
+
+    @Test
+    fun aLinkThatLosesItsBoostChargesTheNextChunkAtTheBaseShare() {
+        // #120: an earned 16 KiB chunk at 18 KiB/s owes ~889 ms. The link slows (a put-back, the screen goes off) and the
+        // next chunk, 8 KiB at the base 4 KiB/s, owes its 2 s from there, not the boosted rate's half second.
+        val earned = PaceConfig(bytesPerSec = 18 * 1024, chunkBytes = 16 * 1024)
+        val base = PaceConfig(bytesPerSec = 4096, chunkBytes = 8192)
+        val window = PaceWindow(earned, startedAt = 0)
+        assertEquals(888, window.fed(16 * 1024, now = 0))
+        window.rebase(base, now = 889)
+        assertEquals(2000, window.fed(8192, now = 889))
+    }
+
+    @Test
+    fun aStepUpDoesNotPayOffTheSlowStretch() {
+        // 60 s on Coded fed 60 KiB on budget. Stepping up to 28 KiB/s starts a fresh window, so the first fast chunk
+        // owes its own ~571 ms rather than nothing (an average since the file began would let a burst through).
+        val fast = PaceConfig(bytesPerSec = 28 * 1024)
+        val coded = PaceConfig(bytesPerSec = 1024, chunkBytes = 2048)
+        val window = PaceWindow(coded, startedAt = 0)
+        assertEquals(0, window.fed(60 * 1024, now = 60_000))
+        window.rebase(fast, now = 60_000)
+        assertEquals(571, window.fed(16 * 1024, now = 60_000))
+    }
+
+    @Test
+    fun anUnchangedPaceKeepsTheWindowRunning() {
+        val window = PaceWindow(kbps1, startedAt = 0)
+        assertEquals(1000, window.fed(1000, now = 0))
+        window.rebase(PaceConfig(bytesPerSec = 1000), now = 500) // equal config: no restart
+        assertEquals(1500, window.fed(1000, now = 500)) // 2000 ms target − 500 ms elapsed
     }
 }

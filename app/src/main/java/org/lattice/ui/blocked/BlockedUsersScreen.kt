@@ -14,7 +14,6 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -35,13 +34,13 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import org.koin.androidx.compose.koinViewModel
 import org.lattice.R
 import org.lattice.ui.components.Avatar
+import org.lattice.ui.components.BarTitle
 import org.lattice.ui.preview.KnitPreview
 
 /**
  * Lists the people the local user has blocked, each with an "Unblock" action. Reached from the
  * chat-list overflow menu. Unblocking restores that person's (never-deleted) message history.
  */
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun BlockedUsersScreen(
     onBack: () -> Unit,
@@ -61,7 +60,7 @@ fun BlockedUsersScreen(
                         )
                     }
                 },
-                title = { Text(stringResource(R.string.blocked_users_title)) },
+                title = { BarTitle(stringResource(R.string.blocked_users_title)) },
             )
         },
     ) { padding ->
@@ -98,7 +97,7 @@ private fun BlockedUserRow(
         modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Avatar(avatarHash = user.avatarHash, name = user.displayName, size = 40.dp)
+        Avatar(avatarHash = user.avatarHash, name = user.displayName, nodeId = user.nodeId, size = 40.dp)
         Spacer(Modifier.width(12.dp))
         Column(modifier = Modifier.weight(1f)) {
             Text(

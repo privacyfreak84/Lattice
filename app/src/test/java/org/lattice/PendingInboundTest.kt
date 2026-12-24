@@ -3,7 +3,9 @@ package org.lattice
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import org.lattice.data.forward.ForwardRepository
 import org.lattice.mesh.PendingInbound
+import org.lattice.mesh.TransportKind
 import org.lattice.mesh.protocol.FrameType
 import org.lattice.mesh.protocol.RelayEnvelope
 import org.lattice.mesh.protocol.WireCodec
@@ -18,7 +20,7 @@ import org.lattice.mesh.protocol.WireEnvelope
 class PendingInboundTest {
     @Test
     fun heldFrameIsReleasedForItsSender() {
-        var clock = 0L
+        val clock = 0L
         val buffer = PendingInbound(now = { clock })
         buffer.hold(wireFor("m1", "alice"), envFor("m1", "alice"), fromNodeId = "n")
 
@@ -29,6 +31,16 @@ class PendingInboundTest {
         assertEquals("n", released.first().fromNodeId)
         // Once released it's gone — a second release yields nothing.
         assertTrue(buffer.release("alice").isEmpty())
+    }
+
+    @Test
+    fun releaseReturnsTheKindAFrameWasParkedWith() {
+        // A LoRa DM parked ahead of its sender's beacon must replay as a LoRa arrival, not as "nearby".
+        val buffer = PendingInbound(now = { 0L })
+        buffer.hold(wireFor("m1", "alice"), envFor("m1", "alice"), fromNodeId = "n", kind = TransportKind.LoRa)
+        buffer.hold(wireFor("m2", "alice"), envFor("m2", "alice"), fromNodeId = "n")
+
+        assertEquals(listOf(TransportKind.LoRa, TransportKind.Other), buffer.release("alice").map { it.kind })
     }
 
     @Test
@@ -48,7 +60,7 @@ class PendingInboundTest {
 
     @Test
     fun duplicateFrameIdIsParkedOnce() {
-        var clock = 0L
+        val clock = 0L
         val buffer = PendingInbound(now = { clock })
         buffer.hold(wireFor("m1", "alice"), envFor("m1", "alice"), "n")
         buffer.hold(wireFor("m1", "alice"), envFor("m1", "alice"), "n")
@@ -82,6 +94,45 @@ class PendingInboundTest {
         assertTrue("oldest frame evicted under the global cap", buffer.release("s0").isEmpty())
         assertEquals(listOf("m1"), buffer.release("s1").map { it.env.id })
         assertEquals(listOf("m2"), buffer.release("s2").map { it.env.id })
+    }
+
+    @Test
+    fun aWholeBacklogFromOneSenderParksUnderTheDefaults() {
+        // A carrier serves a newcomer one sender's whole custody quota at once (ADR 2026-09.9xuu): the park takes
+        // all of it, where it used to take sixteen and leave the rest deduped for the seen window.
+        val quota = ForwardRepository.DEFAULT_MAX_PER_SENDER
+        val buffer = PendingInbound(now = { 0L })
+        repeat(quota + 1) { i -> buffer.hold(wireFor("m$i", "alice"), envFor("m$i", "alice"), "n") }
+
+        assertEquals(quota, buffer.release("alice").size)
+    }
+
+    @Test
+    fun theByteBudgetEvictsOldestFirst() {
+        var clock = 0L
+        val frame = wireFor("m0", "s0")
+        val size = (frame.signed.size + frame.sig.size).toLong()
+        // Room for two frames by bytes, whatever the frame caps say.
+        val buffer = PendingInbound(now = { clock }, maxBytes = 2 * size + size / 2)
+        repeat(3) { i ->
+            buffer.hold(wireFor("m$i", "s$i"), envFor("m$i", "s$i"), "n")
+            clock += 1
+        }
+
+        assertTrue("oldest frame evicted under the byte budget", buffer.release("s0").isEmpty())
+        assertEquals(listOf("m1"), buffer.release("s1").map { it.env.id })
+        // A release returns its bytes: a third frame fits again beside m2.
+        buffer.hold(wireFor("m3", "s3"), envFor("m3", "s3"), "n")
+        assertEquals(listOf("m2"), buffer.release("s2").map { it.env.id })
+        assertEquals(listOf("m3"), buffer.release("s3").map { it.env.id })
+    }
+
+    @Test
+    fun aFrameOverTheWholeByteBudgetIsNeverParked() {
+        val buffer = PendingInbound(now = { 0L }, maxBytes = 8)
+        buffer.hold(wireFor("big", "alice"), envFor("big", "alice"), "n")
+
+        assertTrue(buffer.release("alice").isEmpty())
     }
 
     @Test

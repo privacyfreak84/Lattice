@@ -47,6 +47,15 @@ class PublicKeyBundle private constructor(
         keysetOf(HpkePublicKey.create(HPKE_PARAMS, Bytes.copyFrom(hpkePubBytes), null))
             .getPrimitive(RegistryConfiguration.get(), HybridEncrypt::class.java)
 
+    /**
+     * The raw 32-byte X25519 public key, for the v2 ratchet's X3DH derivations (the same key HPKE
+     * wraps to — reuse is safe, the ratchet's HKDF labels are domain-separated from RFC 9180's).
+     */
+    fun dhPublicKey(): ByteArray = hpkePubBytes.copyOf()
+
+    /** The raw 32-byte Ed25519 public key — the other half of the wire form, for the contact card's `pk`. */
+    fun sigPublicKey(): ByteArray = sigPubBytes.copyOf()
+
     /** A primitive that verifies signatures made by this peer's signing key. */
     fun verifier(): PublicKeyVerify =
         keysetOf(Ed25519PublicKey.create(Ed25519Parameters.Variant.NO_PREFIX, Bytes.copyFrom(sigPubBytes), null))
@@ -58,6 +67,7 @@ class PublicKeyBundle private constructor(
 
     /** The raw-key wire form: a CBOR map of two 32-byte `@ByteString`s, `sigPub` then `hpkePub`. */
     @Serializable
+    @OptIn(ExperimentalSerializationApi::class) // @ByteString is an experimental kotlinx API
     private class Proto(
         @ByteString val sigPub: ByteArray,
         @ByteString val hpkePub: ByteArray,
@@ -78,8 +88,8 @@ class PublicKeyBundle private constructor(
                 .setVariant(HpkeParameters.Variant.NO_PREFIX)
                 .build()
 
-        /** A single-key keyset handle wrapping [key] (random id — irrelevant for a NO_PREFIX key). */
-        private fun keysetOf(key: Key): KeysetHandle =
+        /** A single-key keyset handle wrapping [key] (random id — irrelevant for a NO_PREFIX key). Shared with [XeddsaVerify]. */
+        internal fun keysetOf(key: Key): KeysetHandle =
             KeysetHandle
                 .newBuilder()
                 .addEntry(KeysetHandle.importKey(key).withRandomId().makePrimary())
@@ -95,6 +105,24 @@ class PublicKeyBundle private constructor(
             val sigPub = (sigPrivate.publicKeysetHandle.primary.key as Ed25519PublicKey).publicKeyBytes.toByteArray()
             return build(hpkePub, sigPub)
         }
+
+        /**
+         * Rebuilds a bundle from the two raw 32-byte public keys (the contact card carries them bare, in
+         * `sigPub ‖ hpkePub` order). Re-encodes through the same CBOR proto as [fromPrivate], so
+         * `fromRaw(b.sigPublicKey(), b.dhPublicKey()).encoded == b.encoded` — the pinned string stays
+         * byte-identical to what the peer's own `ProfileContent.pubKey` carries. Null on a wrong length.
+         */
+        fun fromRaw(
+            sigPub: ByteArray,
+            hpkePub: ByteArray,
+        ): PublicKeyBundle? {
+            if (sigPub.size != RAW_KEY_BYTES || hpkePub.size != RAW_KEY_BYTES) return null
+            TinkInit.ensure()
+            return build(hpkePub.copyOf(), sigPub.copyOf())
+        }
+
+        /** Both raw public keys are 32 bytes (RFC 8032 Ed25519, RFC 7748 X25519). */
+        const val RAW_KEY_BYTES = 32
 
         /** Parses a wire/stored [encoded] bundle; null if it is malformed. */
         @OptIn(ExperimentalSerializationApi::class)

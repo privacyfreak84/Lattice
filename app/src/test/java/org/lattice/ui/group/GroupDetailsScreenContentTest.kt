@@ -1,5 +1,8 @@
 package org.lattice.ui.group
 
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
@@ -15,6 +18,7 @@ import org.robolectric.annotation.GraphicsMode
 @RunWith(AndroidJUnit4::class)
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 class GroupDetailsScreenContentTest {
+    @Suppress("DEPRECATION") // junit4.v2 rules swap in StandardTestDispatcher — a test-semantics migration, see roadmap.md
     @get:Rule
     val compose = createComposeRule()
 
@@ -50,5 +54,26 @@ class GroupDetailsScreenContentTest {
         compose.onNodeWithTag("group_member_a").assertIsDisplayed()
         compose.onNodeWithTag("group_member_a").performClick()
         assertEquals("a", opened)
+    }
+
+    @Test
+    fun theMuteRowShowsOnlyWhereMutesAreWired() {
+        var canMute by mutableStateOf(false)
+        compose.setContent {
+            KnitTheme {
+                GroupDetailsScreenContent(
+                    state = state(),
+                    onBack = {},
+                    onOpenMemberProfile = {},
+                    onSetPhoto = {},
+                    onRename = {},
+                    onLeave = {},
+                    canMute = canMute,
+                )
+            }
+        }
+        compose.onNodeWithTag("mute_notifications_row").assertDoesNotExist()
+        canMute = true
+        compose.onNodeWithTag("mute_notifications_row").assertIsDisplayed()
     }
 }

@@ -3,7 +3,45 @@ package org.lattice.data.message
 import java.security.MessageDigest
 
 /** The kind of conversation a thread belongs to — drives per-context notification channel routing. */
-enum class ConversationKind { NEARBY, GROUP, DM }
+enum class ConversationKind {
+    NEARBY,
+    GROUP,
+    DM,
+
+    /**
+     * The Meshtastic room ([Conversations.MESHTASTIC]) — the paired board's primary channel, and the only
+     * kind whose authors are not Knit peers at all. Separate from [NEARBY] because almost nothing Nearby means
+     * is true here: no presence, no open-to-chat, no receipts, no verified key, and a stranger's name on every
+     * post. Keeping the two apart is what stops any of that leaking either way.
+     */
+    MESHTASTIC,
+
+    /**
+     * The MeshCore room ([Conversations.MESHCORE_PUBLIC], ADR 2026-11.gsqu's Stage 6 amendment) — a bound MeshCore
+     * board's Public channel (slot 0), mirrored the way [MESHTASTIC] mirrors a Meshtastic board's primary. The second
+     * bridged room: everything [MESHTASTIC] says holds, and more strictly — every author is a stranger whose name is a
+     * claim nothing on the channel can check, never resolved to a contact. A kind of its own so the two rooms keep their
+     * own notification channel, switch, consent and copy; the rules both share read [isBridged].
+     */
+    MESHCORE,
+
+    /**
+     * A **commons** ([Conversations.COMMONS_PREFIX]) — a spool's shared room (docs/SPOOL_PROTOCOL.md §7.4),
+     * the private instance's group chat with every peer on that relay. Its authors are pinned Knit peers
+     * like a group's, but it has no roster and no ratchet: whoever holds the invite is in,
+     * every member shares the room key, and a post lives on the spool rather than in custody.
+     */
+    COMMONS,
+    ;
+
+    /**
+     * Whether this is a **bridged board room** ([MESHTASTIC] or [MESHCORE]): this phone's own board's public channel,
+     * mirrored here and nowhere else, whose authors are not Knit peers — no relay, no custody, no typing cue, no tapback,
+     * no inline reply, no attachment. The one predicate every rule both rooms share reads ([Conversations.isBridgedRoom]
+     * for an id), so a rule written for one room cannot quietly miss the other.
+     */
+    val isBridged: Boolean get() = this == MESHTASTIC || this == MESHCORE
+}
 
 /**
  * Conversation identity helpers. A "conversation" groups messages into one thread: the public
@@ -16,6 +54,25 @@ enum class ConversationKind { NEARBY, GROUP, DM }
 object Conversations {
     /** Stable id of the public broadcast room, surfaced in the chat list as "Nearby". */
     const val NEARBY: String = "nearby"
+
+    /**
+     * Stable id of the **Meshtastic room** — the paired board's own primary (slot 0) channel, mirrored into a
+     * room on this phone and this phone only: what the board hears lands here, and what is typed here leaves
+     * through the board. Nothing in it ever crosses Knit's mesh.
+     *
+     * The hyphen is the same disjointness trick [GROUP_ID_PREFIX] uses: a node id is 26 characters of base32
+     * and can contain neither, so this can never collide with a DM thread. The `m-` shape leaves room for a
+     * second bridged channel later without re-litigating the namespace.
+     */
+    const val MESHTASTIC: String = "m-public"
+
+    /**
+     * Stable id of the **MeshCore room** (ADR 2026-11.gsqu's Stage 6 amendment) — a bound MeshCore board's Public channel
+     * (slot 0, whatever it holds), mirrored into a room on this phone and this phone only, the second `m-` id
+     * [MESHTASTIC]'s note left room for. Nothing in it ever crosses Knit's mesh, and every post heard there is a
+     * stranger's.
+     */
+    const val MESHCORE_PUBLIC: String = "m-meshcore"
 
     /**
      * The conversation a message belongs to, from [selfId]'s perspective. A group message ([groupId]
@@ -63,16 +120,37 @@ object Conversations {
     fun kindFor(conversationId: String): ConversationKind =
         when {
             conversationId == NEARBY -> ConversationKind.NEARBY
+            conversationId == MESHTASTIC -> ConversationKind.MESHTASTIC
+            conversationId == MESHCORE_PUBLIC -> ConversationKind.MESHCORE
             conversationId.startsWith(GROUP_ID_PREFIX) -> ConversationKind.GROUP
+            conversationId.startsWith(COMMONS_PREFIX) -> ConversationKind.COMMONS
             else -> ConversationKind.DM
         }
+
+    /**
+     * Whether [conversationId] is a **room** — addressed to nobody, with no recipient to seal for. The rooms
+     * differ in almost everything else, so this exists for the handful of rules that genuinely turn on that
+     * shape: profanity screening (a room is read by people who did not choose its every author, so the
+     * lexical pass runs there and only there), retention by volume rather than by thread, and never being a
+     * message request. A commons counts: it is private to its invite, but inside it every member reads every
+     * post, and its posts are cleartext inside the room's seal exactly as the Nearby room's are on the air.
+     */
+    fun isPublicRoom(conversationId: String): Boolean =
+        conversationId == NEARBY || isBridgedRoom(conversationId) || conversationId.startsWith(COMMONS_PREFIX)
+
+    /**
+     * Whether [conversationId] is a **bridged board room** — [MESHTASTIC] or [MESHCORE_PUBLIC], a board's public channel
+     * mirrored on this phone ([ConversationKind.isBridged]). The one predicate for the rules both rooms share: never
+     * relayed or custodied, no typing cue, no tapback, no inline reply, no call or transfer, text only.
+     */
+    fun isBridgedRoom(conversationId: String): Boolean = conversationId == MESHTASTIC || conversationId == MESHCORE_PUBLIC
 
     /**
      * Whether [conversationId] is an accepted/known chat rather than a stranger's **message request** —
      * the single source of truth for the notify gate (`InboundPipeline`), the local retention sweep
      * (`MeshManager`), and the Message Requests UI. Pure: the caller supplies the signals as sets so
-     * a per-conversation check and a whole-list partition share one rule. The broadcast room ([NEARBY]) is
-     * always accepted (public, bounded by retention, never a request); a DM is accepted if it was explicitly
+     * a per-conversation check and a whole-list partition share one rule. A public room ([isPublicRoom]) is
+     * always accepted (bounded by retention, never a request); a DM is accepted if it was explicitly
      * accepted, if its peer is out-of-band verified (a DM's [conversationId] *is* the peer node id, so this
      * is a set lookup), or if the user has authored a message in it.
      *
@@ -94,7 +172,7 @@ object Conversations {
         authoredConversationIds: Set<String>,
         groupSenders: Set<String> = emptySet(),
     ): Boolean =
-        conversationId == NEARBY ||
+        isPublicRoom(conversationId) ||
             conversationId in accepted ||
             conversationId in verifiedNodeIds ||
             conversationId in authoredConversationIds ||
@@ -128,8 +206,29 @@ object Conversations {
         return GROUP_ID_PREFIX + hex
     }
 
+    /**
+     * Whether [id] has the exact shape [groupIdFor] mints: [GROUP_ID_PREFIX] and its lowercase hex digest. For an id a
+     * peer names inside a seal (the group walkie's pairwise beacon, ADR 2026-11.ry36), which must name a held group by its
+     * one canonical spelling.
+     */
+    fun isGroupId(id: String): Boolean =
+        id.length == GROUP_ID_PREFIX.length + 2 * GROUP_ID_BYTES &&
+            id.startsWith(GROUP_ID_PREFIX) &&
+            id.substring(GROUP_ID_PREFIX.length).all { it in HEX }
+
     /** Prefix marking a derived group id; the hyphen guarantees it can't equal a node id. */
     const val GROUP_ID_PREFIX: String = "g-"
+
+    /**
+     * Prefix marking a **commons** — a shared room on a spool (docs/SPOOL_PROTOCOL.md §7.4), one per invite the
+     * user has joined, keyed as `c-` + the room's 64-hex scope id. The same hyphen trick as
+     * [GROUP_ID_PREFIX]: it can never be a node id, and `c-` never collides with `g-` or `m-`.
+     */
+    const val COMMONS_PREFIX: String = "c-"
+
+    /** The conversation id of the commons whose scope id is [scopeIdHex]. */
+    fun commonsIdFor(scopeIdHex: String): String = COMMONS_PREFIX + scopeIdHex
+
     private const val GROUP_ID_SALT = "knit-group-id-v1:"
     private const val GROUP_ID_BYTES = 12 // 24 hex chars — ample to avoid collisions
     private const val HEX = "0123456789abcdef"

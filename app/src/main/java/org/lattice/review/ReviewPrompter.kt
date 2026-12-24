@@ -1,14 +1,14 @@
 package org.lattice.review
 
 import android.content.Context
-import android.content.pm.PackageManager
-import android.os.Build
 import kotlinx.coroutines.flow.first
 import org.lattice.BuildConfig
 import org.lattice.data.MessageRepository
-import org.lattice.data.message.MessageEntity
-import org.lattice.data.settings.SettingsStore
+import org.lattice.data.settings.ReviewPromptStore
 import org.lattice.identity.Identity
+import org.lattice.legal.InstallSource
+import org.lattice.legal.installSourceOf
+import org.lattice.legal.installerPackage
 import org.lattice.ui.ISSUES_URL
 import org.lattice.ui.PLAY_LISTING_URL
 import org.lattice.ui.REPO_URL
@@ -34,7 +34,7 @@ import java.util.concurrent.atomic.AtomicBoolean
  */
 class ReviewPrompter(
     private val context: Context,
-    private val settings: SettingsStore,
+    private val store: ReviewPromptStore,
     private val messages: MessageRepository,
     private val identity: Identity,
     private val inbox: ReviewPromptInbox,
@@ -51,32 +51,18 @@ class ReviewPrompter(
     /** Where the "not really" branch goes: private feedback on the issue tracker, not a public review. */
     val feedbackUrl: String = ISSUES_URL
 
-    /** True when Google Play installed this package. */
-    fun installedFromPlay(): Boolean =
-        try {
-            // getInstallSourceInfo is API 30; on 29 the deprecated getInstallerPackageName gives the installer.
-            @Suppress("DEPRECATION")
-            val installer =
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                    context.packageManager.getInstallSourceInfo(context.packageName).installingPackageName
-                } else {
-                    context.packageManager.getInstallerPackageName(context.packageName)
-                }
-            installer == PLAY_STORE_PACKAGE
-        } catch (_: PackageManager.NameNotFoundException) {
-            false
-        }
+    /** True when Google Play installed this package — the one installer read lives in `legal/InstallSource.kt`. */
+    fun installedFromPlay(): Boolean = installSourceOf(installerPackage(context)) == InstallSource.PLAY
 
     /** The policy inputs as they stand right now — read-only, shared with the debug bridge dump. */
     suspend fun gateInputs(now: Long): ReviewPromptPolicy.Inputs {
         val me = identity.nodeId()
-        val msgs = messages.observeMessages().first()
         return ReviewPromptPolicy.Inputs(
-            peerMessageCount = msgs.count { it.senderId != me && it.kind == MessageEntity.KIND_NORMAL },
-            sentMessageCount = msgs.count { it.senderId == me },
-            engagementStartedAt = settings.reviewEngagementStartedAt.first(),
-            lastAttemptAt = settings.reviewLastAttemptAt.first(),
-            attemptCount = settings.reviewAttemptCount.first(),
+            peerMessageCount = messages.countFromOthers(me),
+            sentMessageCount = messages.countMine(me),
+            engagementStartedAt = store.engagementStartedAt.first(),
+            lastAttemptAt = store.lastAttemptAt.first(),
+            attemptCount = store.attemptCount.first(),
             now = now,
         )
     }
@@ -93,17 +79,13 @@ class ReviewPrompter(
         if (inputs.engagementStartedAt == 0L && inputs.peerMessageCount > 0) {
             // First peer message observed: stamp the local-clock watermark. The age gate can't pass on
             // this same evaluation, so just start the clock and wait for a later chat-list visit.
-            settings.setReviewEngagementStartedAt(inputs.now)
+            store.setEngagementStartedAt(inputs.now)
             return
         }
         if (!ReviewPromptPolicy.shouldPrompt(inputs)) return
         if (!shownThisProcess.compareAndSet(false, true)) return
         // Record before showing (attempt = shown); which button the user taps doesn't change the cooldown.
-        settings.recordReviewAttempt(System.currentTimeMillis())
+        store.recordAttempt(System.currentTimeMillis())
         inbox.offer()
-    }
-
-    private companion object {
-        const val PLAY_STORE_PACKAGE = "com.android.vending"
     }
 }
