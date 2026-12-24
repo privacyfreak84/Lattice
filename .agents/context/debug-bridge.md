@@ -867,6 +867,14 @@ carries `-f 0x20` (`FLAG_INCLUDE_STOPPED_PACKAGES`); `scripts/bridge.sh` always 
   the 2026-11-20 trial ran alpha.1 against alpha.2), each a contact of the other on a live short-range link. Oracle: the
   asker's `heard[].hint` true, then `asks` `waiting` → `answered`, `XFER` on the asker reaching `Done`, `staged` listing
   the transfer, and after the install the asker's `local.versionCode` moving.
+- `…debug.OBSERVE` — **this phone as an attacker's scanner** (`debug/ObserveBridge.kt` over `privacy/ObserverTap`, debug
+  only), Phase 0 of `docs/ANTI_TRACKING_ROADMAP.md`. `--es op start` opens a new log and listens with two Bluetooth scans
+  (adverts on every PHY, side-channel pages) and one Wi-Fi Aware subscribe, all apart from the mesh's own; `stop`, `clear`
+  and `state` (the default) do what they say. A phone never hears itself, so observe with one phone, its mesh stopped
+  (`PAUSE`), and measure the others. Each line of the CSV holds the raw payload and, in `clear_id`, the node id a stranger
+  reads in it with no key. **It names whoever was in range: `clear` it when done, and never attach one to an issue.**
+  `adb exec-out run-as org.lattice cat cache/observer/sightings.csv > run.csv`, then
+  `python3 scripts/privacy/linkability.py run.csv`.
 - `…debug.FIELDLOG` — the **field log** (ADR 2026-10.a239, `docs/FIELD_LOG.md`; `debug/FieldLogBridge.kt`), for the lines
   only it keeps (the spool's push and pull, `link_try` / `link_end`, a relay's session, a radio's relink). `--es op
   state` (the default): `enabled` (Diagnostics' switch, off by default), `bytes`, `lines`, `firstAt` / `lastAt` (wall clock),

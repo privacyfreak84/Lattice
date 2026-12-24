@@ -121,7 +121,8 @@ Extras and reply fields: the action's bullet in `.agents/context/debug-bridge.md
 - **Identity, crypto, data:** `INTRO` (contact cards), `CONTACT` (a peer's contact standing; Accept, Decline, Block,
   Unblock, Remove, Verify), `FACE` (the user's own photo for a peer: state, set, clear, and the ask that probes it never
   leaves the phone), `RATCHET`, `BACKUP`.
-- **Diagnostics:** `FIELDLOG` (the field log's switch, a filtered tail, and an export to pull for `scripts/fieldlog.py`).
+- **Diagnostics:** `FIELDLOG` (the field log's switch, a filtered tail, and an export to pull for `scripts/fieldlog.py`),
+  `OBSERVE` (this phone as a passive scanner, for `scripts/privacy/linkability.py`: start, stop, clear, state).
 - **Fault injection and trials:** `NANFAIL`, `NANSTORM`, `NANREFUSE`, `NANICM`, `NANDIAL`, `NANINIT`,
   `NANMSG`, `NANDORM` (Wi-Fi Aware dormancy: hold awake, force dormant, the duty interval), `MODEL`. Each has a negative control in its bullet; run it too.
 - **UI-test fixtures:** `FLAGMSG`, `FLAGBLOB` (a flagged verdict on a message's attachment or poster), `MSGNOTIF`, `REQNOTIF`, `REVIEW`.

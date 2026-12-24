@@ -117,6 +117,7 @@
                 <action android:name="org.lattice.debug.USBCTL" />
                 <action android:name="org.lattice.debug.UPDATE" />
                 <action android:name="org.lattice.debug.FIELDLOG" />
+                <action android:name="org.lattice.debug.OBSERVE" />
                 <action android:name="org.lattice.debug.CONTACT" />
                 <action android:name="org.lattice.debug.FACE" />
             </intent-filter>

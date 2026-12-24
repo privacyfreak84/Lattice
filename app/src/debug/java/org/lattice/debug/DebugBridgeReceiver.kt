@@ -496,6 +496,7 @@ import java.util.Locale
  * - [ACTION_UPDATE] — peer updates (ADR 2026-11.29m7, [UpdateBridge]): the state, and the chat's Ask, Send, Not now and
  *   Install by `--es op`.
  * - [ACTION_FIELDLOG] — the field log (ADR 2026-10.a239, [FieldLogBridge]): its switch, a filtered tail, an export to pull.
+ * - [ACTION_OBSERVE] — this phone as an attacker's scanner, for the anti-tracking measurements ([ObserveBridge]).
  * - [ACTION_FACE] — the photo the user gives a peer on this phone (ADR 2026-12.zffz): state, set, clear, and the ask that
  *   probes it never leaves the phone (`FaceBridge`)
  * - [ACTION_CONTACT] — a peer's contact standing, and Accept, Decline, Block, Unblock, Remove and Verify by `--es op`
@@ -655,6 +656,10 @@ class DebugBridgeReceiver :
 
                         ACTION_FIELDLOG -> {
                             FieldLogBridge.handle(context, intent)
+                        }
+
+                        ACTION_OBSERVE -> {
+                            ObserveBridge.handle(context, intent)
                         }
 
                         ACTION_CONTACT -> {
@@ -6019,6 +6024,7 @@ class DebugBridgeReceiver :
         const val ACTION_USBCTL = "org.lattice.debug.USBCTL"
         const val ACTION_UPDATE = "org.lattice.debug.UPDATE"
         const val ACTION_FIELDLOG = "org.lattice.debug.FIELDLOG"
+        const val ACTION_OBSERVE = "org.lattice.debug.OBSERVE"
         const val ACTION_CONTACT = "org.lattice.debug.CONTACT"
         const val ACTION_FACE = "org.lattice.debug.FACE"
 
