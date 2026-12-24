@@ -55,7 +55,7 @@ class ReleaseClasspathNoticesTest {
             gated.map { it.packaging }.toSet(),
         )
         val missing =
-            gated.flatMap { notice ->
+            gated.filterNot { it.packaging in NOT_IN_LATTICE }.flatMap { notice ->
                 notice.artifacts
                     .filter { prefix -> coordinates.none { it.startsWith(prefix) && ThirdPartyNotices.claimant(it) == notice } }
                     .map { prefix -> "$prefix (${notice.key})" }
@@ -78,7 +78,7 @@ class ReleaseClasspathNoticesTest {
 
     @Test
     fun everyClaimingNoticeStillMatchesSomething() {
-        ThirdPartyNotices.ALL.filter { it.artifacts.isNotEmpty() }.forEach { notice ->
+        ThirdPartyNotices.ALL.filter { it.artifacts.isNotEmpty() && it.packaging !in NOT_IN_LATTICE }.forEach { notice ->
             val claimed = coordinates.filter { ThirdPartyNotices.claimant(it) == notice }
             assertTrue("'${notice.key}' claims nothing on the release classpath — stale row?", claimed.isNotEmpty())
         }
@@ -95,5 +95,8 @@ class ReleaseClasspathNoticesTest {
         // `group:artifact:version=configA,configB,...`; comment and `empty=` lines fall through the match.
         val LOCK_LINE = Regex("""^([^:#=\s]+):([^:=\s]+):([^=\s]+)=(.*)$""")
         const val RELEASE_CONFIG = "releaseRuntimeClasspath"
+
+        // A stock Lattice release carries no WebRTC (gradle.properties, ADR 2026-12.pg4d), so its lockfile has none either.
+        val NOT_IN_LATTICE = setOf(Packaging.LIVE_CALLS)
     }
 }

@@ -33,7 +33,7 @@ class OutsideUrisTest {
     fun knitsOwnProvidersAreRefused() {
         assertFalse(rule.admits("content", "org.lattice.fileprovider"))
         assertFalse(rule.admits("content", "org.lattice.androidx-startup"))
-        assertFalse("a case variant", rule.admits("content", "App.GetKnit.Knit.FileProvider"))
+        assertFalse("a case variant", rule.admits("content", "Org.Lattice.FileProvider"))
     }
 
     @Test

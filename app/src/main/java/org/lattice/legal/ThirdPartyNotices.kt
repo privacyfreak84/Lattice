@@ -217,6 +217,15 @@ object ThirdPartyNotices {
                 license = License.APACHE_2_0,
                 artifacts = setOf("com.google.zxing:"),
             ),
+            // Lattice: the phone numbers of the parked SMS plane, compiled in whether or not it is on.
+            ThirdPartyNotice(
+                key = "libphonenumber",
+                name = "libphonenumber",
+                project = "Google",
+                url = "https://github.com/google/libphonenumber",
+                license = License.APACHE_2_0,
+                artifacts = setOf("com.googlecode.libphonenumber:"),
+            ),
             ThirdPartyNotice(
                 key = "arsclib",
                 name = "ARSCLib",

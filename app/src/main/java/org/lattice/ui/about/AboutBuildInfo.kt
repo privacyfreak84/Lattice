@@ -112,6 +112,7 @@ internal val BUILD_FLAGS: List<Pair<String, Boolean>> =
         "FACE_REDACTION" to BuildConfig.FACE_REDACTION,
         "STICKER_PACKS" to BuildConfig.STICKER_PACKS,
         "KNIT_ANYWHERE" to BuildConfig.KNIT_ANYWHERE,
+        "SMS_PLANE" to BuildConfig.SMS_PLANE,
         "SEED_DEMO" to BuildConfig.SEED_DEMO,
         "DEMO_DIRECTOR" to BuildConfig.DEMO_DIRECTOR,
     )

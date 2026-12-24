@@ -43,6 +43,7 @@ classpath. Rows read: the component, then the project it comes from, then its SP
 | SQLCipher for Android (`net.zetetic:sqlcipher-android`) — at-rest DB encryption | [SQLCipher](https://github.com/sqlcipher/sqlcipher-android) · [Zetetic LLC](https://www.zetetic.net/sqlcipher/) | BSD-3-Clause (Zetetic) |
 | &nbsp;&nbsp;↳ OpenSSL (statically linked inside SQLCipher's native library) | [The OpenSSL Project](https://www.openssl.org/) | Apache-2.0 (OpenSSL 3.x) |
 | ZXing core — QR generation | [ZXing](https://github.com/zxing/zxing) | Apache-2.0 |
+| libphonenumber — phone numbers for the parked SMS transport | [Google](https://github.com/google/libphonenumber) | Apache-2.0 |
 | ARSCLib — on-device split-APK merge | [REAndroid/ARSCLib](https://github.com/REAndroid/ARSCLib) | Apache-2.0 |
 | apksig — on-device APK re-signing | [Android Open Source Project](https://android.googlesource.com/platform/tools/apksig/) | Apache-2.0 |
 | ThumbHash — image placeholders, ported to Kotlin in `data/image/ThumbHash.kt` (© 2023 Evan Wallace) | [Evan Wallace — evanw/thumbhash](https://github.com/evanw/thumbhash) | MIT |
