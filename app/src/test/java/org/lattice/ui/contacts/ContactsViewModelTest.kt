@@ -1,11 +1,17 @@
+@file:OptIn(ExperimentalCoroutinesApi::class) // UnconfinedTestDispatcher / setMain / advanceUntilIdle are experimental kotlinx APIs
+
 package org.lattice.ui.contacts
 
 import io.mockk.coEvery
 import io.mockk.coVerify
 import io.mockk.every
 import io.mockk.mockk
+import io.mockk.slot
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
@@ -16,6 +22,7 @@ import kotlinx.coroutines.test.setMain
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -27,11 +34,12 @@ import org.lattice.data.message.Conversations
 import org.lattice.data.message.MessageEntity
 import org.lattice.data.peer.PeerEntity
 import org.lattice.data.settings.SettingsStore
+import org.lattice.identity.Alias
 import org.lattice.identity.Identity
 import org.lattice.mesh.FakeMeshController
 import org.lattice.mesh.Peer
+import org.lattice.ui.directoryOf
 import org.lattice.ui.group
-import org.lattice.ui.msg
 import org.lattice.ui.peer
 
 class ContactsViewModelTest {
@@ -44,19 +52,23 @@ class ContactsViewModelTest {
 
     private val peersFlow = MutableStateFlow(emptyList<PeerEntity>())
     private val blockedFlow = MutableStateFlow(emptySet<String>())
-    private val messagesFlow = MutableStateFlow(emptyList<MessageEntity>())
+    private val conversationsFlow = MutableStateFlow(emptyList<String>())
+    private val authoredFlow = MutableStateFlow(emptyList<String>())
     private val groupsFlow = MutableStateFlow(emptyList<GroupEntity>())
     private val acceptedFlow = MutableStateFlow(emptySet<String>())
+    private val groupSendersFlow = MutableStateFlow(emptyMap<String, Set<String>>())
 
     @Before
     fun setUp() {
         Dispatchers.setMain(UnconfinedTestDispatcher())
         coEvery { identity.nodeId() } returns "me"
-        every { peers.observePeers() } returns peersFlow
+        every { peers.observeDirectory() } returns peersFlow.map { directoryOf(it) }
         every { settings.blockedNodeIds } returns blockedFlow
         every { settings.acceptedConversations } returns acceptedFlow
-        every { messages.observeMessages() } returns messagesFlow
+        every { messages.observeConversations(any()) } returns conversationsFlow
+        every { messages.observeConversationsIAuthoredIn(any()) } returns authoredFlow
         every { groups.observeGroups() } returns groupsFlow
+        every { messages.observeGroupSenders(any()) } returns groupSendersFlow
     }
 
     @After
@@ -66,10 +78,98 @@ class ContactsViewModelTest {
 
     private fun vm() = ContactsViewModel(peers, mesh, identity, settings, groups, messages)
 
-    /** Collects [ContactsViewModel.contacts] on the background scope so the flow stays hot for assertions. */
+    /** Collects [ContactsViewModel.state] on the background scope so the flow stays hot for assertions. */
     private fun TestScope.startCollecting(vm: ContactsViewModel) {
-        backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) { vm.contacts.collect {} }
+        backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) { vm.state.collect {} }
     }
+
+    /**
+     * The picker must be able to tell "still resolving" from "you have nobody": the screen draws its
+     * "no contacts yet" empty state on the latter, and flashing it over the chat-list → picker transition
+     * was what made that transition read as jagged.
+     */
+    @Test
+    fun stateIsLoadingUntilTheFlowsFirstEmitThenEmptyIsEmptyNotLoading() =
+        runTest {
+            val vm = vm()
+            assertTrue(vm.state.value.isLoading)
+            startCollecting(vm)
+            advanceUntilIdle()
+            assertFalse(vm.state.value.isLoading)
+            assertTrue(
+                vm.state.value.contacts
+                    .isEmpty(),
+            )
+        }
+
+    /** Our own node id resolves asynchronously; the gap before it lands is loading, not an empty list. */
+    @Test
+    fun stateStaysLoadingWhileOurOwnNodeIdIsStillResolving() =
+        runTest {
+            val gate = CompletableDeferred<String>()
+            coEvery { identity.nodeId() } coAnswers { gate.await() }
+            val vm = vm()
+            startCollecting(vm)
+            peersFlow.value = listOf(peer("val", name = "Val", verified = true))
+            advanceUntilIdle()
+            assertTrue(vm.state.value.isLoading)
+
+            gate.complete("me")
+            advanceUntilIdle()
+            assertFalse(vm.state.value.isLoading)
+            assertEquals(
+                listOf("val"),
+                vm.state.value.contacts
+                    .map { it.nodeId },
+            )
+        }
+
+    /** A contact imported from a link is accepted before any message exists; the picker must list it. */
+    @Test
+    fun anAcceptedPeerWithNoMessagesYetIsAContact() =
+        runTest {
+            val vm = vm()
+            startCollecting(vm)
+            peersFlow.value = listOf(peer("linked", name = "Linked"))
+            acceptedFlow.value = setOf("linked", "g-00112233445566778899aabb")
+            advanceUntilIdle()
+            assertEquals(
+                listOf("linked"),
+                vm.state.value.contacts
+                    .map { it.nodeId },
+            )
+            blockedFlow.value = setOf("linked")
+            advanceUntilIdle()
+            assertEquals(
+                emptyList<String>(),
+                vm.state.value.contacts
+                    .map { it.nodeId },
+            )
+        }
+
+    /** Two contacts who both call themselves Alice are told apart by their alias (ADR 058). */
+    @Test
+    fun sameNamedContactsAreLabelledWithTheirAlias() =
+        runTest {
+            val vm = vm()
+            startCollecting(vm)
+            peersFlow.value =
+                listOf(
+                    peer("a1", name = "Alice", verified = true),
+                    peer("a2", name = "alice", verified = true),
+                    peer("bob", name = "Bob", verified = true),
+                )
+            advanceUntilIdle()
+
+            val byId =
+                vm.state.value.contacts
+                    .associateBy { it.nodeId }
+            assertEquals("Alice (${Alias.aliasFor("a1")})", byId.getValue("a1").displayName)
+            assertEquals(Alias.aliasFor("a1"), byId.getValue("a1").discriminator)
+            assertEquals("alice (${Alias.aliasFor("a2")})", byId.getValue("a2").displayName)
+            assertEquals("Bob", byId.getValue("bob").displayName)
+            assertNull(byId.getValue("bob").discriminator)
+        }
 
     @Test
     fun verifiedPeerAppearsButAPlainNearbyStrangerDoesNot() =
@@ -83,13 +183,13 @@ class ContactsViewModelTest {
 
             assertEquals(
                 setOf("val"),
-                vm.contacts.value
+                vm.state.value.contacts
                     .map { it.nodeId }
                     .toSet(),
             )
             assertEquals(
                 "Val",
-                vm.contacts.value
+                vm.state.value.contacts
                     .single()
                     .displayName,
             )
@@ -101,18 +201,15 @@ class ContactsViewModelTest {
             val vm = vm()
             startCollecting(vm)
             peersFlow.value = listOf(peer("pat", name = "Pat"), peer("rando", name = "Rando"))
-            messagesFlow.value =
-                listOf(
-                    // I authored a DM to "pat" -> accepted (an engaged conversation).
-                    msg(senderId = "me", conversationId = "pat", recipientId = "pat"),
-                    // "rando" DM'd me and I never replied/accepted -> a pending request, excluded.
-                    msg(senderId = "rando", conversationId = "rando", recipientId = "me"),
-                )
+            // Two DM threads exist; I have written in "pat" (an engaged conversation) and never in "rando",
+            // who DM'd me and was never replied to or accepted -> a pending request, excluded.
+            conversationsFlow.value = listOf("pat", "rando")
+            authoredFlow.value = listOf("pat")
             advanceUntilIdle()
 
             assertEquals(
                 setOf("pat"),
-                vm.contacts.value
+                vm.state.value.contacts
                     .map { it.nodeId }
                     .toSet(),
             )
@@ -124,13 +221,13 @@ class ContactsViewModelTest {
             val vm = vm()
             startCollecting(vm)
             peersFlow.value = listOf(peer("rando", name = "Rando"))
-            messagesFlow.value = listOf(msg(senderId = "rando", conversationId = "rando", recipientId = "me"))
+            conversationsFlow.value = listOf("rando")
             acceptedFlow.value = setOf("rando")
             advanceUntilIdle()
 
             assertEquals(
                 setOf("rando"),
-                vm.contacts.value
+                vm.state.value.contacts
                     .map { it.nodeId }
                     .toSet(),
             )
@@ -141,17 +238,50 @@ class ContactsViewModelTest {
         runTest {
             val vm = vm()
             startCollecting(vm)
+            val ours = Conversations.groupIdFor(listOf("me", "amy", "bob"))
             groupsFlow.value =
                 listOf(
-                    group(groupId = Conversations.groupIdFor(listOf("me", "amy", "bob")), members = listOf("me", "amy", "bob")),
+                    group(groupId = ours, members = listOf("me", "amy", "bob")),
                     // A left group's members must not leak into the picker.
                     group(groupId = "g-left", members = listOf("me", "gone"), left = true),
                 )
+            // We created (or posted in) both, so neither is a request; only `left` tells them apart.
+            authoredFlow.value = listOf(ours, "g-left")
             advanceUntilIdle()
 
             assertEquals(
                 setOf("amy", "bob"),
-                vm.contacts.value
+                vm.state.value.contacts
+                    .map { it.nodeId }
+                    .toSet(),
+            )
+        }
+
+    /**
+     * #82: a stranger's group invitation we never answered is a message request on the chat list, so its
+     * members are not contacts either — until the group is accepted the chat list's way, here by a known
+     * peer posting in it (the senders come from the messages table, like the chat list's).
+     */
+    @Test
+    fun aRequestGroupsMembersAreNotContactsUntilAKnownPeerSpeaksInIt() =
+        runTest {
+            val vm = vm()
+            startCollecting(vm)
+            groupsFlow.value = listOf(group(groupId = "g-ridge", members = listOf("river", "me", "val")))
+            groupSendersFlow.value = mapOf("g-ridge" to setOf("river"))
+            peersFlow.value = listOf(peer("val", name = "Val", verified = true))
+            advanceUntilIdle()
+            assertEquals(
+                listOf("val"),
+                vm.state.value.contacts
+                    .map { it.nodeId },
+            )
+
+            groupSendersFlow.value = mapOf("g-ridge" to setOf("river", "val"))
+            advanceUntilIdle()
+            assertEquals(
+                setOf("river", "val"),
+                vm.state.value.contacts
                     .map { it.nodeId }
                     .toSet(),
             )
@@ -166,7 +296,10 @@ class ContactsViewModelTest {
             blockedFlow.value = setOf("val")
             advanceUntilIdle()
 
-            assertTrue(vm.contacts.value.isEmpty())
+            assertTrue(
+                vm.state.value.contacts
+                    .isEmpty(),
+            )
         }
 
     @Test
@@ -176,11 +309,12 @@ class ContactsViewModelTest {
             startCollecting(vm)
             groupsFlow.value =
                 listOf(group(groupId = "g-hike", members = listOf("me", "zoe", "amy")))
+            authoredFlow.value = listOf("g-hike")
             peersFlow.value = listOf(peer("zoe", name = "Zoe"), peer("amy", name = "Amy"))
             mesh.neighbors.value = setOf(Peer("zoe"))
             advanceUntilIdle()
 
-            val result = vm.contacts.value
+            val result = vm.state.value.contacts
             // "zoe" is online so it sorts ahead of "amy" despite the later name.
             assertEquals(listOf("zoe", "amy"), result.map { it.nodeId })
             assertTrue(result.first { it.nodeId == "zoe" }.online)
@@ -201,6 +335,22 @@ class ContactsViewModelTest {
             coVerify { groups.upsert(any()) }
             // The id is derived from the member set (self added), so the same people always resolve identically.
             assertEquals(listOf(Conversations.groupIdFor(listOf("a", "b", "me"))), created)
+            // …and the Internet plane is nudged to mint the group's spool root now: we are the creator, so
+            // spec §3.2 makes us the preferred minter, and without this the thread reads "Not covered by
+            // relays yet" until the next heal (heartbeat / motion / foreground resume).
+            assertEquals(1, mesh.mintGroupRootsCount)
+            // The creator never receives a frame about their own group, so without this write they would be
+            // the one member who never sees the "created this group" line every other member gets on first
+            // sight. Both writers mint the same deterministic id, so the two can never double up.
+            val groupId = Conversations.groupIdFor(listOf("a", "b", "me"))
+            val notice = slot<MessageEntity>()
+            coVerify { messages.save(capture(notice)) }
+            assertEquals(MessageEntity.KIND_GROUP_CREATED, notice.captured.kind)
+            assertEquals("created:$groupId", notice.captured.id)
+            // Us as the subject is also what accepts the new group before anyone writes in it: the authored
+            // set counts notices (MessageDao.conversationsIAuthoredIn).
+            assertEquals("me", notice.captured.senderId)
+            assertEquals(groupId, notice.captured.conversationId)
         }
 
     @Test
@@ -216,5 +366,9 @@ class ContactsViewModelTest {
 
             coVerify(exactly = 0) { groups.upsert(any()) }
             assertEquals(1, created.size)
+            // Nothing was created, so there is no new root to mint — reopening must not nudge the plane,
+            // and must not post a second "created this group" line into a thread that already has one.
+            assertEquals(0, mesh.mintGroupRootsCount)
+            coVerify(exactly = 0) { messages.save(any()) }
         }
 }

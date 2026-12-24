@@ -10,9 +10,12 @@ import androidx.test.platform.app.InstrumentationRegistry
 import androidx.test.services.storage.TestStorage
 import androidx.test.uiautomator.By
 import androidx.test.uiautomator.BySelector
+import androidx.test.uiautomator.Direction
 import androidx.test.uiautomator.UiDevice
 import androidx.test.uiautomator.UiObject2
 import androidx.test.uiautomator.Until
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.junit.After
 import org.junit.Assert.assertTrue
 import org.junit.Before
@@ -20,6 +23,8 @@ import org.junit.Rule
 import org.junit.rules.TestName
 import org.lattice.BuildConfig
 import org.lattice.MainActivity
+import org.lattice.demo.DemoSeeder
+import org.lattice.ui.BackgroundStarts
 import java.util.Locale
 import java.util.regex.Pattern
 
@@ -77,20 +82,25 @@ abstract class SeededUiAutomatorTest {
     @After
     fun captureScreenshotAndReset() {
         screenshot("${javaClass.simpleName}-${testName.methodName}")
-        runCatching {
-            device.setOrientationNatural()
-            device.unfreezeRotation()
-        }
-        runCatching { device.pressHome() }
+        val _ =
+            runCatching {
+                device.setOrientationNatural()
+                device.unfreezeRotation()
+            }
+        val _ = runCatching { device.pressHome() }
     }
 
     /**
      * Cold-starts [MainActivity], optionally deep-linking straight to [route] via the debug `demo_route`
      * extra (e.g. `"chat/nearby"`, `"chat/samr1v00"`, `"contacts"`, `"diagnostics"`; null lands on the
      * seeded chat list), then waits for the app window to be foreground. `CLEAR_TASK` guarantees a fresh
-     * task even if a prior launch left one around.
+     * task even if a prior launch left one around. Waits for [DemoSeeder.seeded] first, as `SeededUiTest.launch`
+     * does: this suite runs in the app's own process, and the seed writes the peers long before the requests and
+     * the room's newest posts, so a list drawn early keeps reflowing under a tap.
      */
     protected fun launch(route: String? = null) {
+        runBlocking { withTimeout(SEED_TIMEOUT_MS) { DemoSeeder.seeded.await() } }
+        BackgroundStarts.allow()
         val intent =
             Intent(context, MainActivity::class.java).apply {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)
@@ -151,6 +161,18 @@ abstract class SeededUiAutomatorTest {
         timeoutMs: Long = DEFAULT_TIMEOUT_MS,
     ): UiObject2 = requireNotNull(waitTag(tag, timeoutMs)) { "no view with testTag '$tag' within ${timeoutMs}ms" }
 
+    /**
+     * Like [requireTag] for a view that takes taps. A chat that has just opened sits out taps for half a second (#418), its
+     * thread included, and `chat_send` is what says so: enabled once the chat takes them.
+     */
+    protected fun requireEnabledTag(
+        tag: String,
+        timeoutMs: Long = DEFAULT_TIMEOUT_MS,
+    ): UiObject2 =
+        requireNotNull(device.wait(Until.findObject(byTag(tag).enabled(true)), timeoutMs)) {
+            "no enabled view with testTag '$tag' within ${timeoutMs}ms"
+        }
+
     /** Like [waitText] but fails the test (not returns null) when the view never appears — a click target. */
     protected fun requireText(
         text: String,
@@ -162,6 +184,58 @@ abstract class SeededUiAutomatorTest {
         desc: String,
         timeoutMs: Long = DEFAULT_TIMEOUT_MS,
     ): UiObject2 = requireNotNull(waitDesc(desc, timeoutMs)) { "no view with contentDescription '$desc' within ${timeoutMs}ms" }
+
+    /**
+     * Like [requireDesc] but scoped to [parent]'s subtree. Use wherever a control repeats once per row and
+     * the unscoped selector would return whichever copy the tree happens to yield first — the Requests
+     * inbox draws one overflow per request, and the seeded inbox is never a single row. [parent] came from
+     * a waiting call, so its children are already materialized and this needs no timeout of its own.
+     */
+    protected fun requireDescIn(
+        parent: UiObject2,
+        desc: String,
+    ): UiObject2 =
+        requireNotNull(parent.findObject(By.descContains(desc))) {
+            "no view with contentDescription '$desc' inside '${parent.resourceName}'"
+        }
+
+    /**
+     * Scrolls the screen's list in [direction] until a view matching [selector] is on screen, and returns it;
+     * fails the test when it never shows within [timeoutMs]. A `LazyColumn` composes only the rows in its
+     * viewport, so a row below the fold has no node at all and no plain wait can find it — how far down it
+     * sits depends on the device's screen height (a short emulator and a tall FTL phone disagree). The list
+     * itself fills in asynchronously, so a scroll that hits the end without a match waits for content and
+     * tries again rather than failing at once.
+     */
+    protected fun scrollTo(
+        selector: BySelector,
+        label: String,
+        direction: Direction = Direction.DOWN,
+        timeoutMs: Long = DEFAULT_TIMEOUT_MS,
+    ): UiObject2 {
+        val deadline = System.currentTimeMillis() + timeoutMs
+        while (System.currentTimeMillis() < deadline) {
+            device.findObject(selector)?.let { return it }
+            val list = device.findObject(By.scrollable(true).pkg(PKG))
+            // scroll() is false once the list cannot move further: let the async content land, then look again.
+            if (list == null || !list.scroll(direction, SCROLL_PERCENT)) {
+                device.wait(Until.findObject(selector), SCROLL_SETTLE_MS)?.let { return it }
+            }
+        }
+        error("no view matching $label within ${timeoutMs}ms of scrolling ${direction.name.lowercase(Locale.ROOT)}")
+    }
+
+    /** [scrollTo] a view with Compose testTag [tag]. */
+    protected fun scrollToTag(
+        tag: String,
+        direction: Direction = Direction.DOWN,
+    ): UiObject2 = scrollTo(byTag(tag), "testTag '$tag'", direction)
+
+    /** [scrollTo] a view whose visible text contains [text]. */
+    protected fun scrollToText(
+        text: String,
+        direction: Direction = Direction.DOWN,
+    ): UiObject2 = scrollTo(By.textContains(text), "text '$text'", direction)
 
     /**
      * Waits up to [timeoutMs] for a view whose visible text equals [text] **exactly**; returns it or null.
@@ -184,6 +258,16 @@ abstract class SeededUiAutomatorTest {
         tag: String,
         timeoutMs: Long = DEFAULT_TIMEOUT_MS,
     ) = assertTrue("expected testTag '$tag' on screen within ${timeoutMs}ms", waitTag(tag, timeoutMs) != null)
+
+    /**
+     * Asserts the view with testTag [tag] leaves the screen (or was never there) within [timeoutMs].
+     * The counterpart to [assertTag] for a row that an action is supposed to remove — an empty-state
+     * assertion would only hold if that row were the last one on the screen.
+     */
+    protected fun assertTagGone(
+        tag: String,
+        timeoutMs: Long = DEFAULT_TIMEOUT_MS,
+    ) = assertTrue("expected testTag '$tag' to leave the screen within ${timeoutMs}ms", device.wait(Until.gone(byTag(tag)), timeoutMs))
 
     /** Asserts a view whose text contains [text] appears within [timeoutMs]. */
     protected fun assertText(
@@ -251,5 +335,14 @@ abstract class SeededUiAutomatorTest {
 
         /** Foreground-window wait after a cold start. */
         const val LAUNCH_TIMEOUT_MS = 15_000L
+
+        /** How long [launch] waits for the demo seed to finish; `SeededUiTest.SEED_TIMEOUT_MS`'s value. */
+        const val SEED_TIMEOUT_MS = 60_000L
+
+        /** How much of the list's height one [scrollTo] step moves: under a screen, so no row is skipped over. */
+        private const val SCROLL_PERCENT = 0.6f
+
+        /** How long [scrollTo] waits for content at the end of the list before it tries again. */
+        private const val SCROLL_SETTLE_MS = 1_000L
     }
 }

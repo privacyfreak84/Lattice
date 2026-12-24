@@ -1,20 +1,17 @@
 package org.lattice.notifications
 
 import android.Manifest
+import android.annotation.SuppressLint
 import android.app.Notification
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.graphics.Bitmap
-import android.graphics.BitmapFactory
-import android.graphics.Canvas
-import android.graphics.Color
-import android.graphics.Paint
 import android.graphics.Typeface
 import android.os.Build
 import android.text.SpannableString
 import android.text.Spanned
+import android.text.format.Formatter
 import android.text.style.StyleSpan
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
@@ -22,13 +19,13 @@ import androidx.core.app.Person
 import androidx.core.app.RemoteInput
 import androidx.core.content.ContextCompat
 import androidx.core.content.LocusIdCompat
-import androidx.core.content.pm.ShortcutInfoCompat
-import androidx.core.content.pm.ShortcutManagerCompat
 import androidx.core.graphics.drawable.IconCompat
+import org.lattice.BuildConfig
 import org.lattice.MainActivity
 import org.lattice.R
 import org.lattice.data.message.ConversationKind
-import java.text.BreakIterator
+import org.lattice.data.message.Conversations
+import org.lattice.ui.util.joinedList
 
 /**
  * Builds and posts "new message" notifications, Signal-style: **one MessagingStyle notification per
@@ -48,10 +45,16 @@ import java.text.BreakIterator
  * messages are not notified, and opening it clears its already-posted notification(s). A Koin process
  * singleton; lives as long as MeshService keeps the process alive.
  */
-class MessageNotifier(
+@Suppress("LargeClass") // the shade's one owner: each thread's lines, mentions, offers, calls and the summary over them
+class MessageNotifier internal constructor(
     private val context: Context,
+    // The conversation shortcuts every notification names (`setShortcutId`), and the avatar painter they share.
+    private val shortcuts: ConversationShortcuts,
 ) : Notifier {
     private val manager = NotificationManagerCompat.from(context)
+
+    /** Every bitmap a notification shows — decoded photos and the generated fallbacks — lives in here. */
+    private val avatars get() = shortcuts.avatars
 
     /** The conversation currently on screen, or null when none is. */
     @Volatile
@@ -84,6 +87,12 @@ class MessageNotifier(
         var kind: ConversationKind = ConversationKind.DM
         var title: String? = null
         var avatarBytes: ByteArray? = null
+
+        /** A photo-less group's cluster; kept here so an inline reply's re-render draws it too. */
+        var faces: List<NotifFace> = emptyList()
+
+        /** The [ConversationShortcuts.stamp] of the latest post or refresh, so a shortcut pass never acts on a newer one. */
+        var stamp = 0L
     }
 
     /** Immutable snapshot of a [ConvState] captured under the lock, so building/posting stays lock-free. */
@@ -94,6 +103,7 @@ class MessageNotifier(
         val isMention: Boolean,
         val title: String?,
         val avatarBytes: ByteArray?,
+        val faces: List<NotifFace>,
         val messages: List<NotifMessage>,
     )
 
@@ -137,11 +147,91 @@ class MessageNotifier(
                 state.kind = conversation.kind
                 state.title = conversation.title
                 state.avatarBytes = conversation.avatarBytes
-                state.count += 1
+                state.faces = conversation.faces
+                state.stamp = shortcuts.stamp()
+                // A keyed line replaces its earlier self (a changed reaction) instead of stacking, and is
+                // still the one line it was for the summary's count.
+                val replaced = incoming.key?.let { state.history.removeKey(it) } == true
+                if (!replaced) state.count += 1
                 renderOf(state, state.history.add(incoming))
             }
         buildAndPost(render, self)
         postSummary()
+    }
+
+    override fun retractReaction(
+        conversationId: String,
+        key: String,
+    ) {
+        val tag = tagFor(conversationId, isMention = false)
+        val self = lastSelf
+        val render =
+            synchronized(states) {
+                val state = states[tag] ?: return
+                if (!state.history.removeKey(key)) return
+                state.count = (state.count - 1).coerceAtLeast(0)
+                if (state.history.isEmpty()) {
+                    states.remove(tag)
+                    null
+                } else {
+                    renderOf(state, state.history.snapshot())
+                }
+            }
+        when {
+            // The reaction was all it said: the notification goes with it.
+            render == null -> {
+                val _ = runCatching { manager.cancel(tag, ID_MESSAGE) }
+            }
+
+            // Re-posted without the line; setOnlyAlertOnce keeps the update silent. A state implies a post,
+            // which recorded [lastSelf], so the null arm is defensive only.
+            self != null -> {
+                buildAndPost(render, self)
+            }
+        }
+        postSummary()
+    }
+
+    override fun reviseMessage(
+        conversationId: String,
+        key: String,
+        body: String?,
+    ) {
+        val self = lastSelf
+        // The line lives under the thread's tag, or under its mention tag when it was posted as a mention.
+        for (tag in listOf(tagFor(conversationId, isMention = false), tagFor(conversationId, isMention = true))) {
+            var cancel = false
+            val render =
+                synchronized(states) {
+                    val state = states[tag] ?: return@synchronized null
+                    if (body == null) {
+                        if (!state.history.removeKey(key)) return@synchronized null
+                        state.count = (state.count - 1).coerceAtLeast(0)
+                        if (state.history.isEmpty()) {
+                            states.remove(tag)
+                            cancel = true
+                            return@synchronized null
+                        }
+                    } else if (!state.history.replaceKey(key) { it.copy(body = body) }) {
+                        return@synchronized null
+                    }
+                    renderOf(state, state.history.snapshot())
+                }
+            when {
+                // The edit was all the notification still said: it goes with the line.
+                cancel -> {
+                    val _ = runCatching { manager.cancel(tag, ID_MESSAGE) }
+                    postSummary()
+                }
+
+                // Re-posted with the line rewritten or gone; setOnlyAlertOnce keeps the update silent. A state implies
+                // a post, which recorded [lastSelf], so the null arm is defensive only.
+                render != null && self != null -> {
+                    buildAndPost(render, self)
+                    postSummary()
+                }
+            }
+        }
     }
 
     override fun onReplied(
@@ -177,7 +267,7 @@ class MessageNotifier(
             }
         if (render == null) {
             // State gone (e.g. process restarted since the notification was shown) — clear the reply spinner.
-            runCatching { manager.cancel(notificationTag, ID_MESSAGE) }
+            val _ = runCatching { manager.cancel(notificationTag, ID_MESSAGE) }
             return
         }
         buildAndPost(render, self)
@@ -189,20 +279,228 @@ class MessageNotifier(
         // Leaving a chat (null) just resumes notifying; opening one clears what it already showed
         // (both its normal and mention entries).
         if (conversationId != null) clearConversation(conversationId)
+        // The open-to-chat cue points at the Nearby room: opening the room by hand is the cue taken.
+        if (conversationId == Conversations.NEARBY) {
+            val _ = runCatching { manager.cancel(ID_OPEN_TO_CHAT) }
+        }
+    }
+
+    override fun notifyOpenToChat(
+        names: List<String>,
+        avatarBytes: ByteArray?,
+    ) {
+        // Already in the room the cue points at: nothing to say. (The policy still counts the peers as
+        // named — the cue was moot, not missed.)
+        if (names.isEmpty() || visibleConversationId == Conversations.NEARBY) {
+            val _ = runCatching { manager.cancel(ID_OPEN_TO_CHAT) }
+            return
+        }
+        val single = names.size == 1
+        val (shown, others) = openToChatNames(names)
+        val title =
+            if (single) {
+                context.getString(R.string.notif_open_to_chat_title_one, names[0])
+            } else {
+                context.resources.getQuantityString(R.plurals.notif_open_to_chat_title, names.size, names.size)
+            }
+        val text =
+            when {
+                single -> {
+                    context.getString(R.string.notif_open_to_chat_body_one)
+                }
+
+                others == 0 -> {
+                    context.getString(R.string.notif_open_to_chat_names_two, shown[0], shown[1])
+                }
+
+                else -> {
+                    context.resources.getQuantityString(
+                        R.plurals.notif_open_to_chat_names_more,
+                        others,
+                        joinedList(context, shown),
+                        others,
+                    )
+                }
+            }
+        // One person: their face (keyed on the name for the letter fallback — no identity reaches here);
+        // several: the room the cue points at.
+        val largeIcon = if (single) avatars.bitmapFor(avatarBytes) ?: avatars.letterAvatar(names[0], names[0]) else avatars.roomAvatar()
+        val notification =
+            NotificationCompat
+                .Builder(context, NotificationChannels.OPEN_TO_CHAT)
+                .setSmallIcon(R.drawable.ic_stat_mesh)
+                .setLargeIcon(largeIcon)
+                .setContentTitle(title)
+                .setContentText(text)
+                .setCategory(NotificationCompat.CATEGORY_SOCIAL)
+                .setContentIntent(openChatIntent(TAG_OPEN_TO_CHAT, Conversations.NEARBY))
+                .setAutoCancel(true)
+                // Every post is a genuine cue — the policy spaces them — so a re-post alerts again.
+                .setOnlyAlertOnce(false)
+                .build()
+        postNotification(null, ID_OPEN_TO_CHAT, notification)
+    }
+
+    override fun notifyTransferOffer(
+        peerId: String,
+        peerName: String,
+        peerAvatarBytes: ByteArray?,
+        fileName: String,
+        sizeBytes: Long?,
+    ) {
+        // Reading the thread already: the card is on screen with Accept and Decline on it.
+        if (peerId == visibleConversationId) return
+        val size = sizeBytes?.takeIf { it > 0 }?.let { Formatter.formatShortFileSize(context, it) }
+        val text =
+            if (size == null) {
+                context.getString(R.string.notif_transfer_offer, fileName)
+            } else {
+                context.getString(R.string.notif_transfer_offer_sized, fileName, size)
+            }
+        val tag = transferTagFor(peerId)
+        val notification =
+            NotificationCompat
+                .Builder(context, NotificationChannels.DMS)
+                // The feature's own mark, which is the whole reason this is not a line in the thread.
+                .setSmallIcon(R.drawable.ic_direct_transfer)
+                .setLargeIcon(avatars.bitmapFor(peerAvatarBytes) ?: avatars.letterAvatar(peerName, peerId))
+                .setContentTitle(peerName)
+                .setContentText(text)
+                .setCategory(NotificationCompat.CATEGORY_MESSAGE)
+                .setContentIntent(openChatIntent(tag, peerId))
+                .setAutoCancel(true)
+                // Standalone, not in the messages group: an offer expires in three minutes and is worth
+                // answering on its own, not folded into "N messages in M chats".
+                .setOnlyAlertOnce(false)
+                .build()
+        postNotification(tag, ID_TRANSFER, notification)
+    }
+
+    override fun notifyUpdateRequest(
+        peerId: String,
+        peerName: String,
+        peerAvatarBytes: ByteArray?,
+    ) {
+        // Reading the thread already: the band is on screen with Send and Not now on it.
+        if (peerId == visibleConversationId) return
+        val tag = UPDATE_PREFIX + peerId
+        val notification =
+            NotificationCompat
+                .Builder(context, NotificationChannels.DMS)
+                .setSmallIcon(R.drawable.ic_direct_transfer)
+                .setLargeIcon(avatars.bitmapFor(peerAvatarBytes) ?: avatars.letterAvatar(peerName, peerId))
+                .setContentTitle(peerName)
+                .setContentText(context.getString(R.string.notif_update_request, BuildConfig.VERSION_NAME))
+                .setCategory(NotificationCompat.CATEGORY_MESSAGE)
+                .setContentIntent(openChatIntent(tag, peerId))
+                .setAutoCancel(true)
+                .build()
+        postNotification(tag, ID_UPDATE, notification)
+    }
+
+    override fun notifyGroupCall(
+        groupId: String,
+        groupTitle: String,
+        speaker: String,
+        others: Int,
+        groupAvatarBytes: ByteArray?,
+        alert: Boolean,
+    ) {
+        // Reading the thread already: its band says the call is on, with Join.
+        if (groupId == visibleConversationId) return
+        val text =
+            if (others <= 0) {
+                context.getString(R.string.notif_group_call_one, speaker)
+            } else {
+                context.resources.getQuantityString(R.plurals.notif_group_call_many, others, speaker, others)
+            }
+        // The lock screen says a call is on, never who, where or in which group: "Alice is on a mesh call" says Alice is
+        // within reach of this phone now (the security design pass of 2026-11-26).
+        val public =
+            NotificationCompat
+                .Builder(context, NotificationChannels.GROUPS)
+                .setSmallIcon(R.drawable.ic_stat_mesh)
+                .setContentTitle(context.getString(R.string.notif_group_call_public))
+                .build()
+        val tag = GROUP_CALL_PREFIX + groupId
+        val notification =
+            NotificationCompat
+                .Builder(context, NotificationChannels.GROUPS)
+                .setSmallIcon(R.drawable.ic_stat_mesh)
+                .setLargeIcon(avatars.bitmapFor(groupAvatarBytes) ?: avatars.letterAvatar(groupTitle, groupId))
+                .setContentTitle(groupTitle)
+                .setContentText(text)
+                .setCategory(NotificationCompat.CATEGORY_MESSAGE)
+                .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+                .setPublicVersion(public)
+                .setContentIntent(openChatIntent(tag, groupId))
+                .setAutoCancel(true)
+                // Standalone, not in the messages group; a replacement for another session of the group is silent.
+                .setOnlyAlertOnce(true)
+                .setSilent(!alert)
+                .build()
+        postNotification(tag, ID_GROUP_CALL, notification)
+    }
+
+    override fun clearGroupCall(groupId: String) {
+        val _ = runCatching { manager.cancel(GROUP_CALL_PREFIX + groupId, ID_GROUP_CALL) }
+    }
+
+    override fun clearOpenToChat() {
+        val _ = runCatching { manager.cancel(ID_OPEN_TO_CHAT) }
     }
 
     override fun clearConversation(conversationId: String) {
         listOf(tagFor(conversationId, false), tagFor(conversationId, true)).forEach { tag ->
             synchronized(states) { states.remove(tag) }
-            runCatching { manager.cancel(tag, ID_MESSAGE) }
+            val _ = runCatching { manager.cancel(tag, ID_MESSAGE) }
         }
+        // The offer heads-up belongs to the same thread and goes when it does — opening the chat puts the
+        // card itself in front of the user, which is more than the notification was offering.
+        val _ = runCatching { manager.cancel(transferTagFor(conversationId), ID_TRANSFER) }
+        val _ = runCatching { manager.cancel(UPDATE_PREFIX + conversationId, ID_UPDATE) }
+        // A group's mesh call heads-up too: the thread's band now offers the call.
+        val _ = runCatching { manager.cancel(GROUP_CALL_PREFIX + conversationId, ID_GROUP_CALL) }
         postSummary()
+    }
+
+    override fun forgetConversation(conversationId: String) {
+        clearConversation(conversationId)
+        // The shortcut is keyed by the conversation id: removing the long-lived one takes the dynamic entry and the
+        // system's cached copy with it, and a copy pinned to the home screen is disabled (ADR 2026-10.jbsa).
+        shortcuts.forget(listOf(conversationId))
+    }
+
+    override fun retainConversations(
+        offered: Set<String>,
+        refreshed: Map<String, NotifConversation>,
+        since: Long,
+    ) {
+        val cleared = ArrayList<String>()
+        synchronized(states) {
+            // A post after the pass read its inputs is newer than anything the pass knows: it stays as posted.
+            for (state in states.values.filter { it.stamp <= since }) {
+                val face = refreshed[state.conversationId]
+                if (state.conversationId !in offered) {
+                    cleared += state.conversationId
+                } else if (face != null) {
+                    // What the next re-render (an inline reply's echo, a Mark read) draws; the posted notification
+                    // keeps its face until then — re-posting it for a new photo would be a post the user did not cause.
+                    state.title = face.title
+                    state.avatarBytes = face.avatarBytes
+                    state.faces = face.faces
+                }
+            }
+        }
+        // Cancelled outside the lock, as Mark read does: a gone conversation's lines would offer a Reply to a thread
+        // that is no longer there.
+        cleared.distinct().forEach(::clearConversation)
     }
 
     override fun onDismissed(tag: String) {
         if (tag == DISMISS_ALL) {
             synchronized(states) { states.clear() }
-            runCatching { manager.cancel(ID_SUMMARY) }
+            val _ = runCatching { manager.cancel(ID_SUMMARY) }
             return
         }
         synchronized(states) { states.remove(tag) }
@@ -213,7 +511,7 @@ class MessageNotifier(
         // Coalesced: one HIGH-importance heads-up, refreshed in place. A Sybil flood only updates the
         // count, never re-alerts (setOnlyAlertOnce). count <= 0 — or the inbox being on screen — cancels it.
         if (count <= 0 || requestsVisible) {
-            runCatching { manager.cancel(ID_REQUESTS) }
+            val _ = runCatching { manager.cancel(ID_REQUESTS) }
             return
         }
         val notification =
@@ -233,7 +531,9 @@ class MessageNotifier(
     override fun setRequestsVisible(visible: Boolean) {
         requestsVisible = visible
         // Opening the inbox clears any already-posted heads-up (the user is looking at the list).
-        if (visible) runCatching { manager.cancel(ID_REQUESTS) }
+        if (visible) {
+            val _ = runCatching { manager.cancel(ID_REQUESTS) }
+        }
     }
 
     /** Snapshots the mutable [state] into an immutable [Render] (call under the [states] lock). */
@@ -247,6 +547,7 @@ class MessageNotifier(
         isMention = state.isMention,
         title = state.title,
         avatarBytes = state.avatarBytes,
+        faces = state.faces,
         messages = messages,
     )
 
@@ -272,8 +573,9 @@ class MessageNotifier(
         // notification at it — that gives the Signal-style avatar in the collapsed, group-child, and heads-up
         // views (Conversations section).
         val title = displayTitle(r.kind, r.title)
-        val avatar = bitmapFor(r.avatarBytes) ?: fallbackAvatar(r.kind, title)
-        pushConversationShortcut(r.conversationId, title, avatar)
+        val conversation = NotifConversation(r.conversationId, r.title, r.avatarBytes, r.kind, r.faces)
+        val avatar = shortcuts.avatarOf(conversation, title)
+        shortcuts.push(conversation, title, avatar)
 
         val channelId = if (r.isMention) NotificationChannels.MENTIONS else NotificationChannels.channelFor(r.kind)
         val builder =
@@ -288,50 +590,22 @@ class MessageNotifier(
                 .setLargeIcon(avatar)
                 .setContentIntent(openChatIntent(r.tag, r.conversationId))
                 .setDeleteIntent(dismissIntent(r.tag))
-                .addAction(replyAction(r.tag, r.conversationId))
-                .addAction(markReadAction(r.tag, r.conversationId))
+                .apply {
+                    // No inline reply for a bridged board room (Meshtastic's or MeshCore's): a post there needs the
+                    // first-use disclosure and the byte budget, both of which live in the composer. A reply typed from
+                    // the shade would be echoed as sent and go nowhere.
+                    if (!r.kind.isBridged) {
+                        // The system's suggested replies answer the newest line, and a reaction's line quotes our
+                        // own message: it would offer "You're welcome" to our own thanks. Only a keyed line is a
+                        // reaction, so suggestions wait for a real message.
+                        val suggest = r.messages.lastOrNull()?.isReactionLine == false
+                        addAction(replyAction(r.tag, r.conversationId, suggest))
+                    }
+                }.addAction(markReadAction(r.tag, r.conversationId))
                 .setAutoCancel(true)
                 .setOnlyAlertOnce(true)
 
         postNotification(r.tag, ID_MESSAGE, builder.build())
-    }
-
-    /**
-     * Publishes (or refreshes) a long-lived dynamic shortcut for [conversationId] carrying the conversation
-     * [avatar] + [title] and a deep-link to the thread. A MessagingStyle notification that references this
-     * via `setShortcutId` gets the Android "conversation" treatment: the shortcut icon renders as the
-     * prominent avatar in every view (collapsed / group-child / heads-up), which a bare `setLargeIcon`
-     * doesn't achieve. Also feeds the launcher long-press / share-sheet with recent conversations.
-     * ShortcutManagerCompat LRU-evicts once over the per-app cap, so this stays bounded.
-     */
-    private fun pushConversationShortcut(
-        conversationId: String,
-        title: String,
-        avatar: Bitmap,
-    ) {
-        val icon = IconCompat.createWithAdaptiveBitmap(avatar)
-        val person =
-            Person
-                .Builder()
-                .setKey(conversationId)
-                .setName(title)
-                .setIcon(icon)
-                .build()
-        val intent =
-            Intent(context, MainActivity::class.java)
-                .setAction(Intent.ACTION_VIEW)
-                .putExtra(MainActivity.EXTRA_ROUTE, "chat/$conversationId")
-        val shortcut =
-            ShortcutInfoCompat
-                .Builder(context, conversationId)
-                .setShortLabel(title.ifBlank { context.getString(R.string.app_name) })
-                .setLongLived(true)
-                .setIcon(icon)
-                .setPerson(person)
-                .setLocusId(LocusIdCompat(conversationId))
-                .setIntent(intent)
-                .build()
-        runCatching { ShortcutManagerCompat.pushDynamicShortcut(context, shortcut) }
     }
 
     /**
@@ -350,7 +624,7 @@ class MessageNotifier(
         val channel: String
         synchronized(states) {
             if (states.isEmpty()) {
-                runCatching { manager.cancel(ID_SUMMARY) }
+                val _ = runCatching { manager.cancel(ID_SUMMARY) }
                 return
             }
             counts = states.values.map { it.count }
@@ -359,7 +633,15 @@ class MessageNotifier(
         }
         val (total, chats) = summaryCounts(counts)
         val summaryText =
-            if (chats >= 2) context.getString(R.string.notif_summary, total, chats) else lines.firstOrNull() ?: ""
+            if (chats >= 2) {
+                context.getString(
+                    R.string.notif_summary,
+                    context.resources.getQuantityString(R.plurals.notif_summary_messages, total, total),
+                    context.resources.getQuantityString(R.plurals.notif_summary_chats, chats, chats),
+                )
+            } else {
+                lines.firstOrNull() ?: ""
+            }
         val inbox =
             NotificationCompat
                 .InboxStyle()
@@ -400,7 +682,7 @@ class MessageNotifier(
         ) {
             return
         }
-        runCatching { if (tag != null) manager.notify(tag, id, notification) else manager.notify(id, notification) }
+        val _ = runCatching { if (tag != null) manager.notify(tag, id, notification) else manager.notify(id, notification) }
     }
 
     /** One summary line: the bold conversation title followed by the latest message preview. */
@@ -428,6 +710,8 @@ class MessageNotifier(
             else -> NotificationChannels.NEARBY
         }
 
+    // InlinedApi: below API 33 ContextCompat answers a POST_NOTIFICATIONS check from areNotificationsEnabled().
+    @SuppressLint("InlinedApi")
     private fun canPost(): Boolean {
         if (!manager.areNotificationsEnabled()) return false
         // Explicit POST_NOTIFICATIONS check (runtime permission on API 33+). areNotificationsEnabled()
@@ -446,92 +730,15 @@ class MessageNotifier(
             .Builder()
             .setKey(id)
             .setName(display)
-            .setIcon(IconCompat.createWithAdaptiveBitmap(bitmapFor(avatarBytes) ?: letterAvatar(display)))
+            .setIcon(IconCompat.createWithAdaptiveBitmap(avatars.bitmapFor(avatarBytes) ?: avatars.letterAvatar(display, key = id)))
             .build()
     }
 
-    /** The real conversation title for all kinds (used for the shortcut label + avatar initial). */
+    /** The real conversation title for all kinds (the shortcut's label, the avatar's initial, the summary line). */
     private fun displayTitle(
         kind: ConversationKind,
         title: String?,
-    ): String =
-        title?.takeIf { it.isNotBlank() } ?: when (kind) {
-            ConversationKind.NEARBY -> context.getString(R.string.notif_title_nearby)
-            ConversationKind.GROUP -> context.getString(R.string.group_unnamed)
-            ConversationKind.DM -> "?"
-        }
-
-    private fun bitmapFor(bytes: ByteArray?): Bitmap? =
-        bytes?.let { runCatching { BitmapFactory.decodeByteArray(it, 0, it.size) }.getOrNull() }
-
-    /**
-     * The photoless avatar for a conversation: the Nearby/broadcast room gets the Knit mesh mark (matching
-     * the chat list's room glyph), everything else gets a [letterAvatar] on its title initial.
-     */
-    private fun fallbackAvatar(
-        kind: ConversationKind,
-        title: String,
-    ): Bitmap = if (kind == ConversationKind.NEARBY) roomAvatar() else letterAvatar(title)
-
-    /**
-     * The Nearby/broadcast room's icon: the Knit mesh mark ([R.drawable.ic_knit_room], the circular variant)
-     * drawn edge-to-edge, the notification twin of the chat list's room glyph (`CircleGlyph` — a
-     * `secondaryContainer` background with the `onSecondaryContainer`-tinted logo filling the circle). The
-     * logo's own disc is the [logoTint] color and its mesh cut-outs reveal the [background] beneath, so the
-     * two-tone circle carries its own contrast — fixed to the light-scheme pair to stay legible on either a
-     * light or dark notification shade. The adaptive mask rounds the square bitmap to the same circle.
-     */
-    private fun roomAvatar(): Bitmap {
-        // CoralSecondaryContainerLight / CoralOnSecondaryContainerLight — the chat-list room glyph colors.
-        val background = 0xFFE0E0EC.toInt()
-        val logoTint = 0xFF181824.toInt()
-        val bitmap = Bitmap.createBitmap(AVATAR_PX, AVATAR_PX, Bitmap.Config.ARGB_8888)
-        val canvas = Canvas(bitmap)
-        canvas.drawColor(background)
-        ContextCompat.getDrawable(context, R.drawable.ic_knit_room)?.mutate()?.apply {
-            setTint(logoTint)
-            setBounds(0, 0, AVATAR_PX, AVATAR_PX)
-            draw(canvas)
-        }
-        return bitmap
-    }
-
-    /**
-     * A generated avatar for [name] when it has no photo: a deterministically-colored circle (the adaptive
-     * mask rounds the filled square) with the leading grapheme initial, mirroring the in-app
-     * [org.lattice.ui.components.Avatar] fallback so notifications match the rest of the app.
-     */
-    private fun letterAvatar(name: String): Bitmap {
-        val bitmap = Bitmap.createBitmap(AVATAR_PX, AVATAR_PX, Bitmap.Config.ARGB_8888)
-        val canvas = Canvas(bitmap)
-        canvas.drawColor(colorFor(name))
-        val paint =
-            Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                color = Color.WHITE
-                textAlign = Paint.Align.CENTER
-                textSize = AVATAR_PX * 0.5f
-                typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.NORMAL)
-            }
-        val baseline = AVATAR_PX / 2f - (paint.descent() + paint.ascent()) / 2f
-        canvas.drawText(avatarInitial(name), AVATAR_PX / 2f, baseline, paint)
-        return bitmap
-    }
-
-    /** A stable, pleasant background hue for [name]'s letter avatar (same name -> same color). */
-    private fun colorFor(name: String): Int {
-        val hue = ((name.hashCode() % HUE_STEPS) + HUE_STEPS) % HUE_STEPS
-        return Color.HSVToColor(floatArrayOf(hue.toFloat(), AVATAR_SAT, AVATAR_VAL))
-    }
-
-    /** The leading grapheme of [name], uppercased (emoji-safe), or "?" when blank — mirrors the in-app avatar. */
-    private fun avatarInitial(name: String): String {
-        val trimmed = name.trimStart()
-        if (trimmed.isEmpty()) return "?"
-        val boundary = BreakIterator.getCharacterInstance().apply { setText(trimmed) }
-        val end = boundary.next()
-        val grapheme = if (end == BreakIterator.DONE) trimmed else trimmed.substring(0, end)
-        return grapheme.uppercase()
-    }
+    ): String = shortcuts.titleOf(kind, title)
 
     /** Deep-link tap: opens (or brings forward) [MainActivity] straight to `chat/<conversationId>`. */
     private fun openChatIntent(
@@ -564,6 +771,7 @@ class MessageNotifier(
     private fun replyAction(
         tag: String,
         conversationId: String,
+        allowGeneratedReplies: Boolean,
     ): NotificationCompat.Action {
         val remoteInput =
             RemoteInput
@@ -583,7 +791,7 @@ class MessageNotifier(
         return NotificationCompat.Action
             .Builder(R.drawable.ic_stat_mesh, context.getString(R.string.notif_action_reply), pending)
             .addRemoteInput(remoteInput)
-            .setAllowGeneratedReplies(true)
+            .setAllowGeneratedReplies(allowGeneratedReplies)
             .setShowsUserInterface(false)
             .build()
     }
@@ -623,6 +831,9 @@ class MessageNotifier(
         isMention: Boolean,
     ): String = if (isMention) MENTION_PREFIX + conversationId else conversationId
 
+    /** Its own tag namespace, so an offer and the thread's messages never overwrite each other. */
+    private fun transferTagFor(conversationId: String): String = TRANSFER_PREFIX + conversationId
+
     companion object {
         const val EXTRA_TAG = "org.lattice.NOTIF_TAG"
         const val EXTRA_CONV = "org.lattice.NOTIF_CONV"
@@ -638,6 +849,7 @@ class MessageNotifier(
         const val DISMISS_ALL = "org.lattice.NOTIF_DISMISS_ALL"
 
         private const val MENTION_PREFIX = "mention:"
+        private const val TRANSFER_PREFIX = "xfer:"
 
         // Notification ids — id 1 is MeshService's foreground notification; 2-5 were the retired per-channel
         // buckets. Per-conversation notifications now share one id disambiguated by tag; the summary gets its own.
@@ -647,14 +859,27 @@ class MessageNotifier(
         // The single coalesced "N message requests" heads-up (standalone — not in the messages group/summary).
         private const val ID_REQUESTS = 8
 
+        // The single "someone nearby is open to chat" cue (standalone; refreshed in place).
+        private const val ID_OPEN_TO_CHAT = 9
+
+        // A direct-transfer offer (standalone, one per peer by tag — it is answered, not read).
+        private const val ID_TRANSFER = 10
+
+        // 11 is StorageAlert's: the mesh could not open its storage because the Keystore refused (ADR 2026-10.47rw).
+
+        // A contact's ask for this phone's Knit (standalone, one per peer by tag, ADR 2026-11.29m7).
+        private const val ID_UPDATE = 12
+        private const val UPDATE_PREFIX = "update:"
+
+        // 13 is UpdateLanded's. A group's mesh call this phone is not in (standalone, one per group by tag, ADR 2026-11.ry36).
+        private const val ID_GROUP_CALL = 14
+        private const val GROUP_CALL_PREFIX = "gcall:"
+
+        // Its PendingIntent tag: a request code of its own so its deep link never clobbers a chat's.
+        private const val TAG_OPEN_TO_CHAT = "open-to-chat"
+
         /** Groups every message notification under one stack with the summary. */
         private const val GROUP_KEY_MESSAGES = "org.lattice.MESSAGES"
-
-        // Generated letter-avatar geometry/palette (source avatars are 256²; this matches closely enough).
-        private const val AVATAR_PX = 256
-        private const val HUE_STEPS = 360
-        private const val AVATAR_SAT = 0.5f
-        private const val AVATAR_VAL = 0.65f
 
         // Request-code action slots (per tag), so open/reply/mark-read/dismiss don't collide.
         private const val CODE_OPEN = 0

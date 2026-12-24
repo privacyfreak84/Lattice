@@ -9,7 +9,6 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.lattice.data.PeerRepository
 import org.lattice.data.peer.PeerEntity
-import org.lattice.mesh.OwnProfileEnvelope
 import org.lattice.mesh.protocol.FrameType
 import org.lattice.mesh.protocol.RelayEnvelope
 import org.lattice.mesh.protocol.WireEnvelope
@@ -17,7 +16,7 @@ import org.lattice.mesh.protocol.WireEnvelope
 /**
  * [SmsBootstrap] never touches the network/SIM itself — [transport]/[peers]/[ownProfile] are mocked, so
  * this pins the *control flow* (when we send, when/whether we record [PeerRepository.setProfileSentAt]),
- * not the wire format (covered by [org.lattice.mesh.OwnProfileEnvelopeTest] and `SmsWireCodecTest`) or
+ * not the wire format (covered by the mesh manager's own tests and `SmsWireCodecTest`) or
  * [SmsTransport]'s own send/receive plumbing (untested at this level — see its class doc and the design
  * notes' explanation of why radio-backed transports in this codebase aren't unit-tested).
  *
@@ -34,9 +33,7 @@ class SmsBootstrapTest {
         coEvery { transport.sendRaw(any(), any()) } returns sendResult
         val peers = mockk<PeerRepository>()
         coEvery { peers.setProfileSentAt(any(), any()) } returns Unit
-        val ownProfile = mockk<OwnProfileEnvelope>()
-        coEvery { ownProfile.signed() } returns wire
-        return Triple(transport, peers, SmsBootstrap(transport, peers, ownProfile, clock = { 1_700_000_000_000L }))
+        return Triple(transport, peers, SmsBootstrap(transport, peers, ownProfile = { wire }, clock = { 1_700_000_000_000L }))
     }
 
     // --- initiate ---

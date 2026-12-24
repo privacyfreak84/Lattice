@@ -1,7 +1,7 @@
 package org.lattice.mesh.sms
 
 import org.lattice.data.PeerRepository
-import org.lattice.mesh.OwnProfileEnvelope
+import org.lattice.mesh.protocol.WireEnvelope
 
 /**
  * Outcome of [SmsBootstrap.initiate] — the UI needs to distinguish these, since "fix the number" and
@@ -38,7 +38,10 @@ enum class AcceptResult { ACCEPTED, NOT_FOUND, SEND_FAILED }
 class SmsBootstrap(
     private val transport: SmsTransport,
     private val peers: PeerRepository,
-    private val ownProfile: OwnProfileEnvelope,
+    // The profile frame the mesh itself publishes, signed ([org.lattice.mesh.MeshManager.signedOwnProfile]). A seam
+    // rather than the manager, so a test needs no mesh; never a second builder, which would mint other bytes under
+    // a frame id peers already hold.
+    private val ownProfile: suspend () -> WireEnvelope,
     // Injectable wall clock, mirroring the house convention (MeshManager, ForwardSync, AckSync,
     // KeyExchange) so setProfileSentAt's timestamp is deterministic under test.
     private val clock: () -> Long = { System.currentTimeMillis() },
@@ -72,5 +75,5 @@ class SmsBootstrap(
         return AcceptResult.ACCEPTED
     }
 
-    private suspend fun sendOwnProfile(phoneNumber: String): Boolean = transport.sendRaw(phoneNumber, ownProfile.signed())
+    private suspend fun sendOwnProfile(phoneNumber: String): Boolean = transport.sendRaw(phoneNumber, ownProfile())
 }

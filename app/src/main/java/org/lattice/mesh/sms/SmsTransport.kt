@@ -74,6 +74,7 @@ class SmsTransport(
     context: Context,
     private val peers: PeerRepository,
     private val scope: CoroutineScope,
+    private val selfId: suspend () -> String,
 ) : MeshTransport {
     private val appContext = context.applicationContext
     private val telephonyManager = appContext.getSystemService(TelephonyManager::class.java)
@@ -81,6 +82,7 @@ class SmsTransport(
     // SmsManager.getDefault() (not Context.getSystemService(SmsManager::class.java), which is API 31+ only —
     // minSdk here is 29) is a static accessor that works on every supported API level, single-SIM only. A
     // dual-SIM subscription-specific manager is out of scope for this batch.
+    @Suppress("DEPRECATION")
     private val smsManager: SmsManager? = runCatching { SmsManager.getDefault() }.getOrNull()
 
     // nodeId -> phoneNumber, refreshed from PeerRepository.observePeers(). The routing table for
@@ -119,6 +121,9 @@ class SmsTransport(
     private val _neighbors = MutableStateFlow<Set<Peer>>(emptySet())
     override val neighbors = _neighbors.asStateFlow()
     override val reachable = _neighbors.asStateFlow()
+
+    // A number says nothing about where its owner is: never a "met" peer, never proof they hold a blob nearby.
+    override val shortRange = false
 
     private val _health = MutableStateFlow(TransportHealth.Unavailable)
     override val health = _health.asStateFlow()
@@ -183,7 +188,7 @@ class SmsTransport(
     }
 
     override fun stop() {
-        receiver?.let { runCatching { appContext.unregisterReceiver(it) } }
+        receiver?.let { val _ = runCatching { appContext.unregisterReceiver(it) } }
         receiver = null
     }
 
@@ -194,12 +199,12 @@ class SmsTransport(
         wire: WireEnvelope,
         to: Peer?,
     ) {
-        // Re-encodes per target via sendRaw rather than once up front — a deliberate small tradeoff for
-        // sharing the encode+send path with sendRaw's single-recipient case below; targets here are this
-        // device's own SMS contact list (not a mesh-wide broadcast), realistically single digits to low
-        // tens, so re-running CBOR+base64 encoding per number is negligible.
-        val targets = if (to == null) phoneNumberFor.values.toList() else listOfNotNull(phoneNumberFor[to.nodeId])
-        targets.forEach { number -> sendRaw(number, wire) }
+        // Every flood and relay reaches a transport's neighbors, and everyone with a number is always this one's. Sent
+        // as they came, each contact would get every room post, profile and stranger's relayed frame at the price of an
+        // SMS, and the carrier would log it. Only a message addressed to the person behind the number goes.
+        val envelope = WireCodec.decodeEnvelope(wire.signed) ?: return
+        val recipient = smsRecipient(envelope, selfId(), to?.nodeId) ?: return
+        phoneNumberFor[recipient]?.let { number -> sendRaw(number, wire) }
     }
 
     /**

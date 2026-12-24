@@ -1,9 +1,9 @@
 package org.lattice.ui.group
 
+import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -16,7 +16,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
@@ -27,7 +26,6 @@ import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
-import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -45,13 +43,11 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextAlign
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -59,12 +55,21 @@ import org.koin.androidx.compose.koinViewModel
 import org.koin.core.parameter.parametersOf
 import org.lattice.R
 import org.lattice.TextLimits
+import org.lattice.clampToUtf16
+import org.lattice.notifications.MuteFor
 import org.lattice.ui.components.Avatar
+import org.lattice.ui.components.BarTitle
 import org.lattice.ui.components.FullscreenImageViewer
 import org.lattice.ui.components.GroupAvatar
+import org.lattice.ui.components.MuteNotificationsRow
+import org.lattice.ui.components.PeerNameText
+import org.lattice.ui.components.noAutofillMenu
+import org.lattice.ui.components.peerBadge
 import org.lattice.ui.image.BlobImage
+import org.lattice.ui.launchOrSay
 import org.lattice.ui.preview.KnitPreview
 import org.lattice.ui.profile.AvatarCropDialog
+import org.lattice.ui.util.countText
 
 /**
  * The group details / settings screen (the group analogue of [org.lattice.ui.profile.ProfileDetailsScreen]):
@@ -88,8 +93,17 @@ fun GroupDetailsScreen(
         viewModel.left.collect { onLeft() }
     }
 
+    // A group photo the explicit-image screen refused changes nothing, so the screen says why.
+    val context = LocalContext.current
+    LaunchedEffect(Unit) {
+        viewModel.photoRefused.collect {
+            Toast.makeText(context, R.string.moderation_photo_refused, Toast.LENGTH_LONG).show()
+        }
+    }
+
     // Group-photo pick → crop → save, mirroring the profile-avatar flow (and the old chat header path).
     val groupPhotoCropTarget by viewModel.groupPhotoCropTarget.collectAsStateWithLifecycle()
+    val mutedUntil by viewModel.mutedUntil.collectAsStateWithLifecycle()
     val groupPhotoPicker =
         rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
             uri?.let(viewModel::pickGroupPhoto)
@@ -108,16 +122,20 @@ fun GroupDetailsScreen(
         onBack = onBack,
         onOpenMemberProfile = onOpenMemberProfile,
         onSetPhoto = {
-            groupPhotoPicker.launch(
+            groupPhotoPicker.launchOrSay(
+                context,
                 PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly),
             )
         },
         onRename = viewModel::renameGroup,
         onLeave = viewModel::leaveGroup,
+        mutedUntil = mutedUntil,
+        canMute = viewModel.canMute,
+        onMute = viewModel::mute,
+        onUnmute = viewModel::unmute,
     )
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun GroupDetailsScreenContent(
     state: GroupDetailsUiState,
@@ -126,6 +144,11 @@ internal fun GroupDetailsScreenContent(
     onSetPhoto: () -> Unit,
     onRename: (name: String) -> Unit,
     onLeave: () -> Unit,
+    // The group's mute (ADR 2026-11.sp7k): when it ends, null while unmuted. Defaulted (no row) for previews and tests.
+    mutedUntil: Long? = null,
+    canMute: Boolean = false,
+    onMute: (MuteFor) -> Unit = {},
+    onUnmute: () -> Unit = {},
 ) {
     var menuOpen by remember { mutableStateOf(false) }
     var showRenameDialog by remember { mutableStateOf(false) }
@@ -135,7 +158,7 @@ internal fun GroupDetailsScreenContent(
     Scaffold(
         topBar = {
             TopAppBar(
-                title = { Text(stringResource(R.string.group_details_title)) },
+                title = { BarTitle(stringResource(R.string.group_details_title)) },
                 navigationIcon = {
                     IconButton(onClick = onBack, modifier = Modifier.size(48.dp)) {
                         Icon(
@@ -196,10 +219,12 @@ internal fun GroupDetailsScreenContent(
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(16.dp),
         ) {
-            // Tappable only when a custom photo is set: the default people glyph has nothing to enlarge,
-            // so onClick stays null and GroupAvatar renders non-interactive (no ripple / no touch target).
+            // Tappable only when a custom photo is set: the members' cluster (or the glyph) has nothing to
+            // enlarge, so onClick stays null and GroupAvatar renders non-interactive (no ripple / no touch target).
             GroupAvatar(
                 photoHash = state.photoHash,
+                groupId = state.groupId,
+                faces = state.faces,
                 size = 96.dp,
                 contentDescription = if (state.photoHash != null) state.title else null,
                 onClickLabel = stringResource(R.string.group_details_view_photo),
@@ -213,14 +238,39 @@ internal fun GroupDetailsScreenContent(
             )
             Text(
                 text =
-                    pluralStringResource(
+                    countText(
                         R.plurals.chat_group_member_count,
-                        state.members.size,
+                        R.string.chat_group_member_count_zero,
                         state.members.size,
                     ),
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
+
+            // The group forward-secrecy status: active, or naming who pins the group at v1 — without this the
+            // silent fallback would be invisible in the field (docs/GROUP_FORWARD_SECRECY.md #5).
+            Text(
+                text =
+                    if (state.fsBlockers.isEmpty()) {
+                        stringResource(R.string.group_details_fs_active)
+                    } else {
+                        stringResource(R.string.group_details_fs_waiting, state.fsBlockers.joinToString())
+                    },
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                textAlign = TextAlign.Center,
+            )
+
+            if (canMute) {
+                MuteNotificationsRow(
+                    mutedUntil = mutedUntil,
+                    now = remember(mutedUntil) { System.currentTimeMillis() },
+                    onMute = onMute,
+                    onUnmute = onUnmute,
+                    // The column is padded already.
+                    horizontalPadding = 0.dp,
+                )
+            }
 
             HorizontalDivider()
 
@@ -242,7 +292,7 @@ internal fun GroupDetailsScreenContent(
 
     if (showPhotoFullscreen && state.photoHash != null) {
         FullscreenImageViewer(
-            model = BlobImage(state.photoHash!!),
+            model = BlobImage(state.photoHash),
             contentDescription = stringResource(R.string.chat_image_viewer_desc),
             title = state.title,
             onDismiss = { showPhotoFullscreen = false },
@@ -288,10 +338,11 @@ internal fun GroupDetailsScreenContent(
 /**
  * One member row: avatar + display name, tappable to open that member's profile. The local user's own
  * row shows a "You" label instead of an online dot and is not tappable; other members show a live
- * online dot when reachable (matching the contact list / profile-details presence indicator).
+ * online dot when reachable (matching the contact list / profile-details presence indicator). Shared with a
+ * commons' room details, whose members are pinned peers like a group's.
  */
 @Composable
-private fun MemberRow(
+internal fun MemberRow(
     member: GroupMemberRow,
     onOpen: (nodeId: String) -> Unit,
 ) {
@@ -305,29 +356,27 @@ private fun MemberRow(
                 .padding(horizontal = 4.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Avatar(avatarHash = member.avatarHash, name = member.displayName, size = 48.dp)
+        Avatar(
+            avatarHash = member.avatarHash,
+            name = member.displayName,
+            nodeId = member.nodeId,
+            size = 48.dp,
+            // A radio of ours sees them right now (MeshController.neighbors); never on our own row.
+            online = member.online && !member.isSelf,
+        )
         Spacer(Modifier.width(12.dp))
-        Text(
+        PeerNameText(
             text = member.displayName,
+            discriminator = member.discriminator,
             style = MaterialTheme.typography.titleMedium,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
             modifier = Modifier.weight(1f),
+            badge = peerBadge(member.nodeId),
         )
         if (member.isSelf) {
             Text(
                 text = stringResource(R.string.chat_self_name),
                 style = MaterialTheme.typography.labelMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-        } else if (member.online) {
-            Spacer(Modifier.width(8.dp))
-            Box(
-                modifier =
-                    Modifier
-                        .size(10.dp)
-                        .clip(CircleShape)
-                        .background(MaterialTheme.colorScheme.tertiary),
             )
         }
     }
@@ -347,8 +396,9 @@ private fun RenameGroupDialog(
         text = {
             OutlinedTextField(
                 value = name,
-                onValueChange = { name = it.take(TextLimits.GROUP_NAME) },
+                onValueChange = { name = it.clampToUtf16(TextLimits.GROUP_NAME) },
                 singleLine = true,
+                modifier = Modifier.noAutofillMenu(),
                 label = { Text(stringResource(R.string.chat_group_name_label)) },
                 supportingText = {
                     Text(

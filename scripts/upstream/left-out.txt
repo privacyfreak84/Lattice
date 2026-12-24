@@ -1,0 +1,13 @@
+.github/label-actions.yml
+.github/review-gates
+.github/workflows/claude.yml
+.github/workflows/crash-report.yml
+.github/workflows/dco.yml
+.github/workflows/label-actions.yml
+.github/workflows/needs-info.yml
+.github/workflows/qodana-report.yml
+.github/workflows/review-gates-report.yml
+.github/workflows/review-gates.yml
+.github/workflows/stale.yml
+.github/workflows/triage.yml
+app/src/screenshotTestDebug/reference

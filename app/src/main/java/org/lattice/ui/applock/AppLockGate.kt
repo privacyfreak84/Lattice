@@ -82,9 +82,7 @@ fun AppLockGate(content: @Composable () -> Unit) {
     when (state) {
         // Nothing rendered yet — avoids a locked-screen flash for the common (App Lock off, or the
         // device has no biometric/credential enrolled) unlocked case.
-        LockState.CHECKING -> {
-            Unit
-        }
+        LockState.CHECKING -> {}
 
         LockState.UNLOCKED -> {
             content()

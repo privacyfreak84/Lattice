@@ -1,8 +1,8 @@
 package org.lattice.data.forward
 
-import androidx.room.Entity
-import androidx.room.Index
-import androidx.room.PrimaryKey
+import androidx.room3.Entity
+import androidx.room3.Index
+import androidx.room3.PrimaryKey
 
 /**
  * A floodable frame this device is carrying for store-and-forward delivery — a DM/group/broadcast-room chat
@@ -24,7 +24,8 @@ import androidx.room.PrimaryKey
  * reaction/receipt/profile frames that share its null recipient/group shape. [origin] records whether we
  * relayed a frame for others (`ORIGIN_RELAY`) or authored it (`ORIGIN_SELF`) — diagnostic only, now that quota
  * eviction is origin-agnostic. [sentAt] is the originator's envelope clock (identical on every node), so
- * trimming each over-quota bucket to its newest-N *by [sentAt]* keeps every node's carried set — and hence its
+ * trimming each over-quota sender, group or room bucket to its newest-N *by [sentAt]*, and the global cap from the
+ * largest sender bucket's oldest frame (ADR 2026-10.7mqm), keeps every node's carried set — and hence its
  * content digest — convergent; without it a chatty originator (which used to bypass the quota outright) held
  * frames a capped carrier could never accept, so the digests never matched. [receivedAt] records local arrival
  * (diagnostic + `ForwardDao.liveRows` ordering only). [expiresAt] drives the TTL sweep and is

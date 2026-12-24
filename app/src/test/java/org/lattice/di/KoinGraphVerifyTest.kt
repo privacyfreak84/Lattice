@@ -1,0 +1,184 @@
+package org.lattice.di
+
+import android.app.Application
+import android.content.Context
+import com.google.crypto.tink.KeysetHandle
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.StateFlow
+import org.junit.Test
+import org.koin.core.annotation.KoinExperimentalAPI
+import org.koin.dsl.module
+import org.koin.test.verify.verify
+import org.lattice.call.CallMedia
+import org.lattice.call.CallSignals
+import org.lattice.call.CallWalkie
+import org.lattice.call.GroupLaneMesh
+import org.lattice.call.SpeechToText
+import org.lattice.call.SttModel
+import org.lattice.call.TonePlayer
+import org.lattice.call.TurnSource
+import org.lattice.data.crypto.KeystoreSecret
+import org.lattice.data.settings.ContributionJournal
+import org.lattice.data.settings.InboundSettings
+import org.lattice.data.settings.ModelLoadJournal
+import org.lattice.data.sticker.StickerPackCaller
+import org.lattice.data.sticker.StickerPackContract
+import org.lattice.data.sticker.StickerPackStore
+import org.lattice.data.sticker.StickerSourceReader
+import org.lattice.fieldlog.FieldJournal
+import org.lattice.fieldlog.FieldRecorder
+import org.lattice.fieldlog.FieldTap
+import org.lattice.identity.IdentitySource
+import org.lattice.mesh.RadioSupport
+import org.lattice.mesh.crypto.PublicKeyBundle
+import org.lattice.mesh.inet.LinkPeers
+import org.lattice.mesh.inet.LinkScope
+import org.lattice.mesh.lora.BoardPlane
+import org.lattice.mesh.lora.LoraAuthorCheck
+import org.lattice.mesh.spool.FreeKeyJournal
+import org.lattice.mesh.spool.SpoolTicketJournal
+import org.lattice.mesh.spool.TicketKeyJournal
+import org.lattice.moderation.NameScreen
+import org.lattice.moderation.TextModerator
+import org.lattice.translate.TranslateEngine
+import org.lattice.ui.call.stt.SttModelFiles
+import java.io.File
+
+/**
+ * The whole production graph — every module `KnitApplication` starts in this variant — checked without building it:
+ * every constructor parameter of every definition must resolve to another definition. A type a module never
+ * provides is a crash at first use on the phone (or, in a test, an exception that surfaces as the *next*
+ * class's failure, `testing.md`'s `UncaughtExceptionsBeforeTest`), so it fails here instead, named.
+ *
+ * Koin's verifier reads constructors, not the lambdas, so a parameter the module passes by hand rather than
+ * through `get()` is listed in [extraTypes] with the reason it is not a definition.
+ */
+class KoinGraphVerifyTest {
+    @OptIn(KoinExperimentalAPI::class)
+    @Test
+    fun everyDefinitionResolves() {
+        // Plus the voice calls' graph where this variant wires one (di/CallWiring; unit tests build the debug one, and
+        // `-PliveCalls=false`, `-PmeshCalls=false`, `-Pstt=false` or `-PknitAnywhere=false` checks that build's).
+        val calls = listOfNotNull(callModule()).toTypedArray()
+        // And the developer view's (di/DevViewWiring, ADR 2026-10.s7wg) where this variant wires it.
+        val devView = listOfNotNull(devViewModule()).toTypedArray()
+        // And the face detector's (di/FaceRedactionWiring, ADR 2026-10.whkk) where this variant wires it.
+        val faceRedaction = listOfNotNull(faceRedactionModule()).toTypedArray()
+        // And the offline translation's (di/TranslateWiring, ADR 2026-10.t2h6) and the direct links' (di/DirectLinkWiring,
+        // ADR 2026-10.a5yj) where this variant wires them: both on in debug, so a definition either lacks crashes there.
+        val translate = listOfNotNull(translateModule()).toTypedArray()
+        val directLinks = listOfNotNull(directLinkModule()).toTypedArray()
+        // And the sticker-pack import's (di/StickerPackWiring, ADR 2026-12.xhy9) where this variant wires it.
+        val stickerPacks = listOfNotNull(stickerPackModule()).toTypedArray()
+        module {
+            includes(
+                appModule,
+                meshModule,
+                moderationModule,
+                uiModule,
+                *calls,
+                *devView,
+                *faceRedaction,
+                *translate,
+                *directLinks,
+                *stickerPacks,
+            )
+        }.verify(extraTypes = extraTypes + noLiveCalls)
+    }
+
+    private companion object {
+        // A build without live calls hands CallManager `CallMedia.None` and `TurnSource.None` inline (ADR 2026-10.swvp);
+        // one with them must resolve both to their definitions, so only that build excuses them.
+        val noLiveCalls = if (LIVE_CALLS_WIRED) emptyList() else listOf(CallMedia::class, TurnSource::class)
+
+        val extraTypes =
+            listOf(
+                // androidContext() — supplied by startKoin, not a definition.
+                Context::class,
+                Application::class,
+                // Lambdas and values a module writes inline: EmojiCatalogLoader's asset opener and glyph test,
+                // LinkPreviewService's screening hooks, ContactImporter's plane flag, CrashStore's directory,
+                // ThemePreferences' dynamic-colour flow, and WalkieTalk's send (peer, chunk, cast ticket, cast too, continuation).
+                Function0::class,
+                Function1::class,
+                Function2::class,
+                Function3::class,
+                Function4::class,
+                Function5::class,
+                Boolean::class,
+                File::class,
+                Flow::class,
+                // Built in the lambda itself: the identity file's Keystore wrap, MessageCrypto's keysets (read off
+                // IdentityKeyStore), ScopedTextModerator's per-scope screeners, Diagnostics' RadioSupport.probe.
+                KeystoreSecret::class,
+                KeysetHandle::class,
+                // LinkProver's public bundle, read off IdentityKeyStore in its definition (ADR 2026-11.264w).
+                PublicKeyBundle::class,
+                TextModerator::class,
+                // ShownNames' name screen, built from the word lists in its definition (ADR 2026-11.y4pc).
+                NameScreen::class,
+                RadioSupport::class,
+                // The field log's journal, built over its noBackupFilesDir directory in the FieldLog definition.
+                FieldJournal::class,
+                // The field log's tap: the developer view's EventConsole where it is wired, FieldTap.NONE inline elsewhere.
+                FieldTap::class,
+                // The call graph's recorder, a lambda over FieldLog resolved at each record (CallWiring.fieldLog).
+                FieldRecorder::class,
+                // Narrow interfaces a module satisfies with a concrete singleton it already holds:
+                // `get<SettingsStore>()` as InboundSettings / ContributionJournal / ModelLoadJournal,
+                // `get<Identity>()` as IdentitySource.
+                InboundSettings::class,
+                ContributionJournal::class,
+                ModelLoadJournal::class,
+                IdentitySource::class,
+                // Free tickets' stores (ADR 2026-10.s3ep): `get<TicketKeyStore>()` as TicketKeyJournal / FreeKeyJournal and
+                // `get<SettingsStore>()` as SpoolTicketJournal, handed to FreeUploads.
+                TicketKeyJournal::class,
+                FreeKeyJournal::class,
+                SpoolTicketJournal::class,
+                // The voice calls' seams, written inline over MeshManager so building the call graph builds nothing
+                // else (di/CallWiring), and the ring's alert timeout.
+                CallSignals::class,
+                Long::class,
+                // The direct leg's link, handed to the media as a field of the DirectCallPath it already holds.
+                StateFlow::class,
+                // The walkie's seam over the same late-bound reads (§3.11).
+                CallWalkie::class,
+                // The group call lane's seam over MeshManager and the radio lease, written inline in its definition
+                // (CallWiring.groupLaneGraph, ADR 2026-12.fc65).
+                GroupLaneMesh::class,
+                // The caller's tones' player (C-3.13-14), a ToneGeneratorPlayer built in CallToneSync's definition.
+                TonePlayer::class,
+                // The walkie transcript's model (C-3.11-9): the store's default pins, the engine handed over as the seam it
+                // implements, the model's files as `get<SttModelStore>()` hands them to MoonshineSpeech, and the one-lane
+                // dispatcher the module writes inline.
+                SttModel::class,
+                SttModelFiles::class,
+                SpeechToText::class,
+                CoroutineDispatcher::class,
+                // OutsideUris' authority set, read off the installed manifest by `OutsideUris.of` (#284).
+                Set::class,
+                // The sticker-pack import (ADR 2026-12.xhy9): `get<StickerPackRepository>()` as its store, the
+                // ContentStickerReader built in its definition, and its consent view model's request and caller, handed
+                // over as parameters by the activity.
+                StickerPackStore::class,
+                StickerSourceReader::class,
+                StickerPackContract.Request::class,
+                StickerPackCaller::class,
+                // The LoRa planes by board kind (ADR 2026-11.gsqu, Stage 2): LoraDirectRouter's sinks and LoraStatusRepository's
+                // faces, built in their definitions from each kind's qualified single.
+                Map::class,
+                // A plane's kind (ADR 2026-11.gsqu, Stage 5a-2): its traits, link and hooks, and the author check, built
+                // inline by `loraPlaneOf` over each kind's qualified link.
+                BoardPlane::class,
+                LoraAuthorCheck::class,
+                // The translator's engine: `get<SlimtEngine>()` handed over as the seam it implements (di/TranslateWiring).
+                TranslateEngine::class,
+                // The direct links' seams over the mesh, built inline so neither graph needs the other first
+                // (di/DirectLinkWiring): the transport's MeshLinkScope and the links' MeshLinkPeers.
+                LinkScope::class,
+                LinkPeers::class,
+            )
+    }
+}

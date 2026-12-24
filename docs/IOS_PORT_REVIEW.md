@@ -1,5 +1,7 @@
 # iOS port review — risks, gaps, and pre-release changes
 
+<!-- doc-lint: record — a dated review; it names the code as it stood when written -->
+
 Reviewed 2026-07-04, against the shipped two-plane transport (BLE + Wi-Fi Aware behind
 `CompositeMeshTransport`) and the layered CBOR wire. Assumption (per direction): the iOS app will be
 largely a **separate codebase**; this review is about what the *protocol and the Android app* should
@@ -12,6 +14,25 @@ look like so that codebase can interoperate, and what on iOS simply cannot be re
 > sections below are retained as the design rationale and the cross-platform contract —
 > `mesh/protocol/GoldenVectorTest` pins the frozen v1 wire bytes an iOS/Swift codec must reproduce. The
 > marker/version numbers in the prose below reflect the pre-1.0 alpha state at review time.
+
+> **Corrections (2026-09, from the iOS port's first pass).** Where this review and the code disagree, the
+> code and `vectors/` win. These claims below are out of date:
+>
+> - **The advert is 24 bytes, not 16:** the capabilities' low byte, the node id's 16 raw bytes, the
+>   custody digest cue (u32, big-endian), the L2CAP PSM (u16, big-endian) and a flags byte
+>   (`BleAdvertPayload`). A parser accepts 23 bytes or more.
+> - **Node ids are 128 bits:** lowercase unpadded base32 of the first 16 bytes of
+>   SHA-256(`"knit-node-id-v2:"` + bundle), 26 characters. §2.1's 8-byte `[a-z0-9]` scheme is gone.
+> - **The HELLO is two-way.** The responder replies with its own HELLO (`LinkHandshake`), as §1.1's last
+>   note asked.
+> - **File chunks are 16 KiB** (`LinkFraming.FILE_CHUNK_BYTES`), not 64 KiB.
+> - **§2.2's Tink-isms are gone** (the launch baseline): the bundle holds raw keys, signatures are bare
+>   64-byte Ed25519, and wrapped keys are bare `enc ‖ ct`.
+> - **§2.3's vectors exist.** `vectors/` holds the codec fixtures, keyed vectors, and the frames the iOS
+>   port emits (`vectors/README.md`).
+> - **Android still cannot find an iPhone.** Neither fallback profile in §1.1 has shipped, and Android's
+>   responder refuses a dial from a node id that sorts below its own, so today an iPhone links to an
+>   Android phone only when the iPhone's id sorts higher.
 
 **TL;DR verdict:**
 
@@ -117,7 +138,7 @@ AWDL — but its shape is incompatible with an open stranger-mesh:
   `"knit-mesh-nan-pmk-v1"`); Apple derives NDP security from its pairing
   ceremony. Even if discovery matched, the data paths wouldn't.
 - **Service-name format.** Info.plist `WiFiAwareServices` names are `_name._proto`, ≤15 chars,
-  letters/numbers/dashes. `app.getknit.knit.MESH.v6` (24 chars, dots) can't be declared on iOS at
+  letters/numbers/dashes. `org.lattice.MESH.v6` (24 chars, dots) can't be declared on iOS at
   all. If any iOS NAN story is ever wanted (even iOS⇄iOS), the name must be Apple-conformant — and
   renaming is a discovery hard-partition, so it must ride a pre-release break, not a post-release
   one.
@@ -162,8 +183,10 @@ hooks if that ever changes.
   more often than `ANDROID_ID`, which only softens an already-soft block deterrent), `SafetyNumber`
   (sorted `id|bundle` pair → SHA-256 → 8×5 digits), blob addresses (lowercase-hex SHA-256 of
   ciphertext), `FrameId` (16 random bytes, base64url, no padding), and the **`Alias`
-  display-name derivation (FNV-1a over nodeId into word tables) — if the word lists aren't ported
-  byte-identically, the two platforms show different names for the same peer.**
+  display-name derivation (`SHA-256("knit-alias-v2:" + nodeId)`, each byte an index into one of three
+  256-entry word lists in `AliasWords.kt`, three bytes per token; `AliasTest` pins the lists' fingerprint
+  and golden vectors) — if the word lists aren't ported byte-identically, the two platforms show different
+  names for the same peer.**
 - **AEAD header binding** is a plain string: `"$id|$senderId|$sentAt|$thread"` — portable, but the
   `thread` value's derivation (recipient id for DMs, group id for groups) must be in the spec.
 
@@ -209,16 +232,34 @@ direction), key bundles, signatures over known keys, sealed/opened `EncEnvelope`
 safety-number/digest/alias derivations — validated by a JVM test and consumed verbatim by the future
 iOS test suite. Vectors are the single cheapest way to keep two codebases from drifting.
 
+### 2.3a The v2 epoch ratchet is CryptoKit-native by construction
+
+The DM forward-secrecy scheme (`docs/FORWARD_SECRECY_RATCHET.md`, `EncEnvelope.v = 2`) was designed
+against this port from day one: every primitive is X25519 / HKDF-SHA256 / Ed25519 / AES-256-GCM —
+all first-class in CryptoKit (`Curve25519.KeyAgreement`, `HKDF<SHA256>`, `Curve25519.Signing`,
+`AES.GCM`) — and every derivation is a labeled HKDF over raw 32-byte keys with no Tink shapes on the
+wire (the ratchet header carries bare X25519 pubs; message keys are derived, never wrapped). The
+normative surface an iOS implementation reproduces is exactly: the `knit/dm/v2/...` label set, the
+X3DH ikm layout (`0xFF*32 ‖ DH1 ‖ DH2 ‖ DH3`), the epoch info binding (`dir ‖ u32be(se) ‖ u32be(pe)`),
+the signed-prekey signing bytes, and the state rules in the design doc (epoch advance, monotone
+numbering, replacement/purge, the tiebreak). `RatchetCryptoTest` doubles as the cross-check — it
+re-derives everything through an independent RFC 5869 HKDF and pins RFC 7748 vectors — and the
+`GoldenVectorTest` v2 fixtures (`ratchetInit`, `ratchetHeader`, `prekeyInfo`, `encEnvelopeV2`,
+`profileContentPrekey`) are the byte-exact wire targets.
+
 ### 2.4 Convergence constants become cross-platform law
 
 The convergent-custody-quota invariant (see `.agents/rules/mesh.md` and `.agents/context/store-and-forward.md`) — every node must bound the carried set by
 the *identical* rule, or digests never match and the cue plane churns — now spans platforms. The
-custody TTLs, global cap, per-sender/per-group/broadcast quotas, the eviction key (frame-global
-`(sentAt, id)`, newest-N), `FrameType.isCustodial`'s exact membership, and the `StoreDigest` fold
+custody TTLs, global cap, per-sender/per-group/broadcast quotas, the eviction keys (frame-global
+`(sentAt, id)` newest-N for each bucket; for the global cap, the largest sender bucket's oldest frame, ADR
+2026-10.7mqm), the group gate (a group frame is carried only when its roster derives to its id and names its
+sender), `FrameType.isCustodial`'s exact membership, and the `StoreDigest` fold
 (FNV-1a 64: offset `0xCBF29CE484222325`, prime `0x100000001B3`, over the id's UTF-8 bytes; XOR
 across the set) are **protocol constants, not tuning knobs**. On the BLE plane a divergence is less
 catastrophic than on NAN (persistent links, no scarce NDI) but still means every digest exchange
-re-runs. Extract them into one clearly-marked normative object and cover them in the vectors.
+re-runs. Extract them into one clearly-marked normative object and cover them in the vectors
+(`vectors/custody-v1.json` covers the keep-and-evict rule and the group gate).
 
 ## 3. Feature-by-feature port assessment
 
@@ -227,7 +268,7 @@ re-runs. Extract them into one clearly-marked normative object and cover them in
 | E2E DMs / groups | Clean after §2.2 | CryptoKit HPKE needs iOS 17+ (a fine floor) |
 | Store-and-forward custody | Clean | Constants normative (§2.4); Room → GRDB/SQLite |
 | Broadcast room / reactions / receipts / mentions / replies | Clean | Pure wire types |
-| Blob attachments | Mostly clean | Content addressing + `AttachmentCrypto` trivial. Android *encodes* WebP (`WebpTranscode`/`AnimatedWebpMuxer`); iOS decodes WebP natively (14+) but encoding needs libwebp — either bundle it or let iOS originate JPEG/HEIC-transcoded-to-JPEG. `attachmentMime` already rides the wire; **specify the cross-platform mime set** (e.g. `image/webp`, `image/jpeg`, `image/png`) so neither side sends what the other can't render |
+| Blob attachments | Mostly clean | Content addressing + `AttachmentCrypto` trivial. Android *encodes* WebP (`WebpTranscode`/`AnimatedWebpMuxer`); iOS decodes WebP natively (14+) but encoding needs libwebp — either bundle it or let iOS originate JPEG/HEIC-transcoded-to-JPEG. `attachmentMime` rides sealed in `MessageContent` (never on the cleartext frame — ADR 035); **specify the cross-platform mime set** (e.g. `image/webp`, `image/jpeg`, `image/png`) so neither side sends what the other can't render. Harder since ADR 2026-09.qq2r: arbitrary **files** carry an open type set plus a sealed `attachmentName`/`attachmentSize`, so the mime set to pin is now "what both sides *render inline*", with everything else falling to the named-file bubble — which is the graceful default a port gets for free. An iOS build must also advertise `Protocol.CAP_FILES` before Android will offer a file to it. Link-preview cards (ADR 2026-09.n752) add one more MIME, `application/vnd.knit.link-preview`: a CBOR container (`LinkPreviewBlob`, own golden vectors) whose inner picture is JPEG or WebP, and `Protocol.CAP_LINK_PREVIEW` gates whether Android attaches one toward a DM/group peer |
 | Content moderation | Medium effort | Detoxify ALBERT int8 TFLite + NSFW model run under LiteRT on iOS (or convert to Core ML); `SentencePieceTokenizer` is ~200 lines of pure logic to port. Parity matters: App Store UGC rules (1.2) require filtering + report + block — we have all three, keep them |
 | Identity / keys | Clean after §2.2 | Keychain-resident Curve25519; `DeviceTag` from `identifierForVendor` |
 | Notifications | Rework | Channels → UNNotification categories/threads; local-only (no push in an offline mesh); fire only while the app runs — aligns with the background story in §1.1 |

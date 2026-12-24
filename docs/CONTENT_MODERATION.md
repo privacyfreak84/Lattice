@@ -1,13 +1,18 @@
 # Knit — On-device Content Moderation
 
 How Knit limits abusive content — vulgar/abusive **text** and explicit/inappropriate **images** —
-entirely **on-device**. The app has no `INTERNET` permission and never talks to a server, so every
+entirely **on-device**. Moderation never talks to a server (the app's only Internet users are the opt-in
+relay plane and opt-in link previews, both off by default, and neither is a moderation channel), so every
 check runs locally against bundled assets/models; no cloud moderation API (Perspective, Cloud Vision
 SafeSearch, ML Kit cloud) is usable.
 
 > **Mesh threat model.** There is no central moderator. A tampered client can skip any *sender-side*
 > check, so **receiver-side hiding is the real protection**; sender-side is good-citizen UX. Knit
-> therefore screens on both ends. Receiver-side hiding is user-controlled by the **Content filtering**
+> therefore screens what is sent only where strangers read it — the **Nearby room** and the **Meshtastic
+> room** — and screens everything that arrives, in every conversation (ADR 2026-10.9rh6). A DM, a group or a
+> commons post is never checked on the sender's phone: the classifiers miss things and misfire, and in a
+> private conversation the reader's own toggle decides. Avatars and group photos are the exception, screened
+> when set, because a face is shown to everyone. Receiver-side hiding is user-controlled by the **Content filtering**
 > toggle (default on — see the *User control* note in §1); the recipient can opt out, but a peer can
 > never force unscreened content onto a recipient who leaves it on. No on-device moderation is perfect — classifiers have false
 > positives/negatives, are English-centric, and are evadable; this raises the bar, it is not a
@@ -17,22 +22,28 @@ SafeSearch, ML Kit cloud) is usable.
 
 ```
 moderation/            TextModerator / ImageModerator interfaces + Verdict types
-  LexicalTextFilter      pure-Kotlin profanity filter (deterministic first pass)
+  ModelLoadGuard         poison-pill around each model's first load (§8) + ModelLoadPolicy
+  LexicalTextFilter      pure-Kotlin word-list filter (deterministic first pass; slurs or profanity)
   HybridTextModerator    lexical first, ML classifier second (ml = MlTextModerator — Phase 4, wired)
+  ScopedTextModerator    room: slurs → profanity → ML; DMs/groups: slurs → ML (ADR 2026-10.d62w)
+  NameScreen             names, statuses, group names: split variants, inside-word terms, real names (ADR 2026-11.y4pc)
+  ShownNames             what a name is drawn as: blank when flagged, cached by text
   NsfwImageModerator     TFLite NSFW image classifier (graceful degradation if no model)
-  WordList               loads assets/moderation/profanity_en.txt
+  WordList               loads assets/moderation/profanity_en.txt + slurs_en.txt
 di/ModerationModule.kt   Koin: binds TextModerator + ImageModerator
 data/BlobRepository.kt   image-moderation hub: send/receive screening + per-hash verdict cache
+data/FileTypes.kt        what bytes ACTUALLY are (§7): the image-signature sniff, apk/archive refusals
 data/blob/BlobVerdictEntity.kt   `blob_verdicts` table (NSFW verdict cached by content hash)
-assets/moderation/       profanity_en.txt, nsfw.tflite (LFS), README.md
+assets/moderation/       profanity_en.txt, slurs_en.txt, name_{embeddable,exclusions,allowed}_en.txt, nsfw.tflite, README.md
 ```
 
 User control: a **Content filtering** toggle (default on) in Profile →
 `SettingsStore.contentFilteringEnabled`. It means **"hide sensitive content others send to me"** and
 gates **receive-side hiding only** — the inbound text collapse, the inbound image blur, and the
-explicit-avatar rejection (off → adopt the avatar anyway). The toggle does **not** affect what you can
-send: the sender-side "good-citizen" checks (block abusive text, confirm/hard-block explicit images) and
-the Nearby-room protection always run, and the on-device models always screen (so the receive-side
+explicit-avatar rejection (off → adopt the avatar anyway), and the notification and chat-list preview of a
+flagged message, which read "Message hidden" while it is on. The toggle does **not** affect what you can
+send: the public rooms' sender-side checks (block abusive text and explicit images) and the screen of your
+own avatar and group photos always run, and the on-device models always screen (so the receive-side
 hide/reveal flips reactively when the toggle changes, without re-scanning). The hide is applied at
 display/decision time, not at screen time, so a verdict is always cached.
 
@@ -52,16 +63,67 @@ base literals; severity ≥ 2, with the `lgbtq` identity tag and common innocent
 Morphological derivatives and contextual cases are backstopped by the ML pass; licensing in
 [`THIRD-PARTY-NOTICES.md`](../THIRD-PARTY-NOTICES.md).
 
+**Scopes.** That profanity list is the Nearby room's alone: private DMs and groups are not
+sworn-at-by-default spaces we police. Identity slurs are the exception, flagged in **every** scope by a
+second list, `assets/moderation/slurs_en.txt`, from the same generator: the corpus's `racial` and
+`religious` tags at severity ≥ 3, a hand-picked handful of anti-LGBTQ slurs (the `lgbtq` tag itself mixes
+slurs with self-descriptions), each term's plural (the matcher does not stem), and **without** the
+in-group spelling `nigga` and `coon` (raccoon). It runs ahead of the classifier because the classifier does
+not catch a slur aimed at a person: Detoxify scores it as an *insult*, a label we ignore so private rudeness
+goes through (e.g. `identity_attack` 0.06 for the n-word alone, 0.00 for several others). The measurements
+and the policy are ADR 2026-10.d62w; `SlurListTest` pins both the inclusions and the exclusions.
+
 ### Hook points
 
-- **Outbound (block-on-send):** `MeshManager.sendChat()` returns `false` and stores/sends nothing if
+- **Outbound (block-on-send, the public rooms only):** `MeshManager.sendChat()` for the Nearby room and
+  `sendPublicPost()` for the Meshtastic room return a refusal and store/send nothing if
   `isTextFlagged(text)`. `ChatViewModel.send()` keeps the draft and toasts; only an accepted message
-  clears the input (via the `clearInput` event).
-- **Inbound (flag-on-receive):** `MeshManager.deliverChat()` always classifies and stores flagged
+  clears the input (via the `clearInput` event). A DM, a group message and a commons post
+  (`sendCommons()`) are never classified on the way out (ADR 2026-10.9rh6) — a slur in one is collapsed on
+  receipt, behind the receiver's toggle, not refused on send.
+- **A shared position is taken out first.** `isTextFlagged` classifies `GeoUri.strip(text)` and answers
+  `false` when nothing is left (ADR 2026-09.tss4): the position rides the body as a `geo:` token of digits,
+  and the lexical pass below reads leet digits as letters, so a run of coordinates can spell a blocked word
+  (`LexicalTextFilterTest` pins one). Both directions go through this one function, so the strip is
+  symmetric by construction.
+- **Inbound (flag-on-receive):** `InboundPipeline.deliverChat()` always classifies and stores flagged
   messages with `MessageEntity.moderation = MODERATION_TEXT_FLAGGED` (still stored, never dropped). The
   chat bubble collapses them behind tap-to-reveal **only when the content-filtering toggle is on** —
   `ChatViewModel` gates `ChatRow.moderationFlagged` on `contentFilteringEnabled`, so toggling it
-  reveals/hides reactively. Block-sender reuses the existing long-press menu.
+  reveals/hides reactively. Neither a notification nor a list preview has a tap to reveal, so under the
+  same toggle the notification (`InboundPipeline.notificationBody`) and the chat-list and message-requests
+  preview (`messagePreview(…, hideFlagged)`) say "Message hidden" instead of the words. Block-sender reuses
+  the existing long-press menu.
+- **Quoted words are moderated too** (ADR 2026-10.gpa3). A reply's quote is the sender's claim, judged against
+  the original this phone holds (`QuoteVerifier`). A verified quote carries the original's own verdict into
+  `MessageEntity.replyToFlagged`; an unverified one has its snippet screened on arrival, by the same moderator in
+  the same scope as a body. Either way a reply quoting flagged words is hidden like a flagged message: every
+  surface reads one predicate, `MessageEntity.hiddenByFilter`, and the search query's SQL mirrors it. The flag is
+  the original's *own* verdict, so it does not chain: a reply to a reply hidden only for its quote shows.
+
+### Names (ADR 2026-11.y4pc)
+
+A display name, a status, a group's name and a Meshtastic board's long name go through `NameScreen`, never the
+toxicity model, which on name data caught about one offensive name in a hundred. A name is often one run-together
+handle, so the screen reads it as split variants (camelCase, digit runs) through the whole-word filter, looks inside
+its words for the terms no dictionary word or real name holds (`name_embeddable_en.txt`, cut first at
+`name_exclusions_en.txt`, with a digit a leet letter only between letters), and lets a real name that is a profanity
+term (`name_allowed_en.txt`: Dick, Coon, Shota) pass when it is written in plain letters. A slur is never allowed. The
+three lists are generated by `scripts/gen-name-screen-lists.py` from the shipped lists, the SCOWL dictionaries and
+pinned name data; `NameListsTest` holds their contract, `vectors/name-screen-v1.json` pins the answers for knit-ios,
+and `NameScreenCorpusTest` re-measures on demand.
+
+- **Your own name and status are screened when set**, in `ProfileViewModel.save` and onboarding's name page, with the
+  room's rules: a flagged one is refused with a reason and stays in its field. Not gated by the toggle, like the photo.
+- **Everyone else's are screened where they are drawn**, behind Content filtering. `PeerRepository` builds every label
+  index with `ShownNames`' presenter while the toggle is on, so a flagged name labels as its alias on every surface
+  that reads a label — lists, the chat, notifications, conversation shortcuts, calls and Telecom — including a raw row
+  name a caller passes to `labelFor`. `PeerDirectory.shown` / `PeerLabelIndex.shown` present a status, a board's long
+  name and a name a rename or photo notice froze; `shownGroup` presents a group name, read against the slur list alone,
+  so a flagged one gives way to the members' title. Our own name is never presented. Nothing is stored or rewritten:
+  the signed profile and group frames stay byte for byte.
+- **Not covered:** a commons room's name (its relay operator's), and a name frozen into a message body as `@mention`
+  text, which is the message's own words and screened with them.
 
 ## 3. Image moderation (implemented; model required to activate)
 
@@ -80,39 +142,64 @@ on-demand model delivery (`ai-delivery`), no manifest permissions — so it can'
 Kotlin-2.4 graph or the no-`INTERNET` offline design. (See the version catalog for the full rationale,
 including why not LiteRT 2.x.)
 
+**Lifecycle (ADR 2026-09.cq9z).** Each model is mapped straight out of the APK's stored entry
+(`moderation/TfLiteModels.mapAsset` — `openFd` + `FileChannel.map`, no `tensorflow-lite-support`; the
+`noCompress "tflite"` line is what makes it work) into an `Interpreter` built with explicit options (two
+threads, XNNPACK), and held on a `moderation/ModelLease`: loaded on first use, inference serialised behind
+the lease's mutex off the main thread, **released after ten minutes without a classify** and reloaded on
+the next one — through `ModelLoadGuard` again, so a reload that faults natively latches like a first load.
+A load that returned nothing (missing asset, Java failure, latched) is *spent* for the process and never
+retried. The price is one cold reload per quiet stretch; the warm-ups (`KnitApp` on resume, `MeshService`
+when a peer arrives after none) hide it on the send path.
+
 **Hook points** (`BlobRepository` is the hub; verdicts cached by SHA-256 in `blob_verdicts`, so
 identical bytes are scanned once across send/receive):
 
-- **Outbound (context-dependent):** `AttachmentStore.ingest()` always stores the image and reports a
-  flag via `BlobRepository.isImageExplicit(bitmap)`; `ChatViewModel.attach()` then decides by
-  conversation:
-  - **DMs / groups — warn-and-confirm (allowed but discouraged):** a flagged image is **not staged
-    until the user confirms** a "send anyway?" dialog (`confirmAttachment` → `confirmFlaggedAttachment()`;
-    declining GCs the blob).
+- **Outbound (the Nearby room only):** `AttachmentStore.ingest()` always stores the image, and when the
+  caller asks (`screen = true`) reports a flag via `ImageScreeningService.isImageExplicit(bytes)` — reached
+  from the photo picker, the keyboard, the camera, and from `ingestFile` whenever a picked file's bytes turn
+  out to carry an image signature (§7). `ChatViewModel` asks only in the Nearby room (`screen = isRoom`):
   - **Public Nearby broadcast room — hard-blocked (no confirmation bypass):** the flag drops the image
     with a toast and GCs the blob, because it broadcasts to everyone in range.
+  - **DMs / groups / the commons — not screened** (ADR 2026-10.9rh6; until then a "send anyway?" dialog). Every
+    recipient screens the picture on arrival and blurs it behind its own toggle — a commons attachment, keyed like a
+    group's (ADR 2026-10.xhfr), is screened after it is decrypted, exactly as one from a group is.
 
-  A clean image stages immediately; GIFs are screened on their first frame. The send-side checks above
-  always run (they are not gated by the toggle).
-- **Inbound (flag-on-receive):** `MeshBlobStore.saveIncoming()` → `BlobRepository.screenImage()` always
-  caches a verdict; the chat UI blurs flagged attachments behind tap-to-view (`AttachmentImage`,
-  `ChatRow.attachmentFlagged`) **only when the content-filtering toggle is on** — `ChatViewModel` gates
-  `ChatRow.attachmentFlagged` on `contentFilteringEnabled` (reactive). Bytes are stored regardless, so a
-  false positive never drops content.
-- **Avatars:** received avatars are always screened in `saveIncoming` / `MeshManager.onAvatarReceived`;
+  A clean image stages immediately. The room's check always runs (it is not gated by the toggle).
+- **Inbound (flag-on-receive):** `MeshBlobStore.ingest()` → `ImageScreeningService.screenImage()`
+  always caches a verdict for a plaintext blob, whichever plane brought it: a radio pull reaches it through
+  `saveIncoming()`, a spool fetch through `MeshManager.scopeBlobs().save` (#109 — a bare insert there left a
+  spool-pulled group photo or avatar with no verdict), and so does a copy the phone makes from its own sealed one
+  instead of pulling it (a room post of a picture it holds from a DM or group with the poster, ADR 2026-10.mptm). The screen runs **before** the bytes
+  are stored (as does
+  `onAvatarReceived`'s), so "held" always means "screened" to a frame handled on another coroutine. The chat UI blurs flagged attachments behind tap-to-view
+  (`AttachmentImage`, `ChatRow.attachmentFlagged`) **only when the content-filtering toggle is on** —
+  `ChatViewModel` gates `ChatRow.attachmentFlagged` on `contentFilteringEnabled` (reactive). Bytes are
+  stored regardless, so a false positive never drops content. **What "always" rests on:** the decision is
+  taken from *our own* state — the message row's mime and key — never from the `LinkFraming.FileHeaderWire`
+  the serving peer wrote, which `BlobExchange.onRequest` lets any neighbour choose (knit/knit-next#30).
+- **Avatars:** received avatars are always screened in `ingest` / `InboundPipeline.onAvatarReceived`;
   a flagged avatar is **not adopted** (the peer falls back to its monogram) **when the content-filtering
   toggle is on** — `onAvatarReceived` / `adoptAdvertisedAvatar` gate the reject decision on
   `contentFilteringEnabled`, so with the toggle off the avatar is adopted anyway (an at-arrival decision,
-  not reactive). Applies on both the direct-push and multi-hop pull paths. (Own-avatar send-screening is
-  intentionally omitted — every recipient screens what it receives, so an explicit own-avatar is dropped
-  on their side when they have filtering on.)
+  not reactive). Applies on the direct-push, multi-hop pull and spool paths — a pulled avatar names no
+  message row at all, so nothing local can mark it audio and its screen is unconditional. **Held is not
+  adoptable:** a refused avatar's bytes can stay — the sealed profile whose cleartext names them pins them
+  in custody, and the spool fetches from custody before any profile is applied — so both profile writers
+  adopt a held avatar only when screening has not refused it (`InboundPipeline.avatarAdoptable`, the avatar
+  half of the group photo's decided-vs-shown rule).
+- **Own avatar and group photo (screened when set):** `AvatarStore.saveOwnAvatar` screens the encoded 256²
+  JPEG — the bytes every peer will pull — before it stores them, and answers null for a flagged one: the
+  profile keeps its old photo (`PhotoChange.REFUSED`) and a group sends no update (`photoRefused`), and the
+  screen says why. Not gated by the toggle, fail-open when the model is latched (ADR 2026-10.9rh6). A
+  modified client can skip it, so the receive-side screen above stays the real protection.
 
 ### 3.1 Bundled NSFW model
 
 `assets/moderation/nsfw.tflite` is the **GantMan `nsfw_model` MobileNetV2 (140/224)** classifier:
 input `[1,224,224,3]` float32 normalized `÷255`, softmax output `[1,5]` =
 `drawings, hentai, neutral, porn, sexy`; `NsfwImageModerator` defaults flag on
-`hentai+porn+sexy ≥ 0.7`. It is a 17 MB float model (managed via Git LFS — see §5). Its license is vetted — MIT, © 2020 The nsfw_model Developers (attributed in
+`hentai+porn+sexy ≥ 0.7`. It is a 17 MB float model (a plain Git blob — see §5). Its license is vetted — MIT, © 2020 The nsfw_model Developers (attributed in
 [`THIRD-PARTY-NOTICES.md`](../THIRD-PARTY-NOTICES.md)); tune `threshold`/`unsafeClasses` on-device. A quantized `.tflite` (~4–5 MB) drops in
 unchanged — `NsfwImageModerator` auto-detects uint8 input.
 
@@ -146,7 +233,7 @@ tokenizer. Fully offline, no `INTERNET`.
 
 ### 4.2 What's wired
 
-- `assets/moderation/{toxicity.tflite (LFS), tokenizer.json, labels.txt}`.
+- `assets/moderation/{toxicity.tflite, tokenizer.json, labels.txt}`.
 - `moderation/SentencePieceTokenizer.kt` — pure-Kotlin Unigram tokenizer (parses `tokenizer.json` via
   kotlinx-serialization; no native lib). JVM unit-tested against HF goldens (`SentencePieceTokenizerTest`).
 - `moderation/MlTextModerator.kt` — tokenize → pad/truncate to 128 → TFLite Interpreter → per-category
@@ -164,12 +251,13 @@ To re-export or re-tune the model, see the `detoxify-mobile` repo (`README.md`).
 After any dependency change, regenerate the lockfile for **all** configs (AGENTS.md gotcha):
 `./gradlew :app:dependencies --write-locks` then `./gradlew lint`.
 
-## 5. Git LFS for model files
+## 5. Model files are plain Git blobs
 
-`*.tflite` is tracked via Git LFS (`.gitattributes`). Contributors and CI **must have git-lfs
-installed** (`git lfs install`) or checkouts get pointer files instead of real models and the build
-ships a broken classifier. Models are large binaries (the NSFW model is 17 MB); keeping them out of
-the packfile keeps clones fast. `.tflite` is also kept uncompressed in the APK
+The two `.tflite` models (about 32 MB together) are ordinary Git blobs, not Git LFS: F-Droid's
+build server has no LFS support, and a checkout without it gets 130-byte pointer stubs that both
+moderators would read as an unreadable model and silently allow everything. `.gitattributes` records
+why and must not regain a `*.tflite filter=lfs` rule; the `checkModerationModels` task in
+`app/build.gradle.kts` fails the build on a stub model. `.tflite` is also kept uncompressed in the APK
 (`androidResources { noCompress += "tflite" }`) so TFLite can mmap it.
 
 ## 6. Verification
@@ -177,12 +265,221 @@ the packfile keeps clones fast. `.tflite` is also kept uncompressed in the APK
 - **Unit (`./gradlew :app:testDebugUnitTest`):** `LexicalTextFilterTest` (normalization/evasions/
   Scunthorpe), `HybridTextModeratorTest` (lexical short-circuit / ML fallthrough), `WordListTest` (the
   shipped `profanity_en.txt` asset contract — single `[a-z]+` tokens, sorted, no dupes, sentinels
-  present, identity/innocent terms excluded). The image classifier and hooks need a device + model and
-  are not JVM-testable.
+  present, identity/innocent terms excluded), `SlurListTest` (the same contract for `slurs_en.txt`, its
+  pinned exclusions, and the DM chain flagging a slur with no model). The image classifier and hooks need
+  a device + model and are not JVM-testable.
 - **Build/lint:** `./gradlew :app:assembleDebug :app:lintDebug detekt`.
 - **Device (two physical phones — the mesh can't form on an emulator):** send abusive text → blocked
-  with toast (both toggle states); send an explicit image → confirm-in-DM / hard-block-in-room (both
-  states); receive both from a peer → with the toggle **on** text is collapsed, image blurred with
-  tap-to-view, and a flagged avatar shows the peer's monogram; with the toggle **off** received text and
-  images are shown and a flagged avatar is adopted. Flipping the toggle while a chat is open reveals/hides
-  already-received text and images reactively.
+  with toast in the Nearby room, sent in a DM (both toggle states); send an explicit image → hard-block in
+  the room, sent in a DM (both states); set an explicit avatar → refused with a message; receive both from a
+  peer in a DM → with the toggle **on** text is collapsed, its notification and chat-list preview read
+  "Message hidden", the image is blurred with tap-to-view, and a flagged avatar shows the peer's monogram;
+  with the toggle **off** received text and images are shown and a flagged avatar is adopted. Flipping the
+  toggle while a chat is open reveals/hides already-received text and images reactively.
+
+## 7. Audio and files are not screened
+
+**Voice notes and arbitrary files ship unscreened.** No on-device model classifies speech, nothing at all
+classifies a PDF or a spreadsheet, and the app has no cloud moderation option — the same constraint stated
+at the top of this document. So both are stored with `MessageEntity.moderation = MODERATION_NONE`, and the
+screening hooks skip them explicitly by MIME (`VoiceAudio.isVoice` for audio; anything non-`image/*` for a
+file — `AttachmentStore.ingestVoice` and `ingestFile` bypass the image pipeline entirely and never reach
+`ImageScreeningService`). The gate is deliberate rather than incidental: `NsfwImageModerator`
+would have failed open on undecodable audio bytes anyway, but relying on that would have left a wasted
+decode and a meaningless cached verdict in `blob_verdicts`, and would have read as screening that works.
+
+**One thing files *closed* rather than opened.** Skipping by MIME means a MIME is a way past the classifier,
+and a picker that reports `application/octet-stream` for a JPEG would have been one. So `ingestFile` reads
+the bytes' own signature (`FileTypes.imageMimeOf`) and hands anything that is really an image back to the
+image pipeline — downscaled, re-encoded and screened — whatever it was called. A wrong guess costs nothing:
+a failed decode falls through to storing the file as-is. And on the receive side nothing had to change,
+because `InboundPipeline.onObtained` → `screenHeldAttachment` already decrypts and screens **every**
+keyed attachment MIME-blind: an image mislabelled as a file still lands with a cached verdict, and the file
+bubble draws a "may contain sensitive content" line rather than a blur, there being no image to blur.
+
+**The receive-side skip reads local state only, and only for a *sealed non-image*.**
+`MeshBlobStore.ingest` (behind both `saveIncoming` and the spool's `scopeBlobs().save`) asks `messages.attachmentMimeForHash(hash)` and
+`messages.attachmentKeyForHash(hash)`, never the `LinkFraming.FileHeaderWire.mime` the serving peer wrote
+— that header is unauthenticated and `BlobExchange.onRequest` serves a blob to any neighbour that asks, so
+gating on it let a hostile server switch screening off for its own blob (knit/knit-next#30). Both halves
+matter. The mime alone would not be enough: a Nearby-room attachment is not re-sealed, so *its*
+`attachmentMime` rides in the clear and lands in the row verbatim, which would merely move the spoof from
+any neighbour to the message's author. Requiring a key costs nothing legitimate — neither the mic nor the
+file picker is offered in the room (below), so a room attachment is an image or, since ADR 2026-09.n752, a
+link-preview card, and a card is not skipped but *opened* (§7.1) — and it states the real reason for the
+skip: a sealed attachment's stored bytes are ciphertext the image decoder cannot read either way, which is
+why the real screen for one happens after decryption in `InboundPipeline.onObtained`. A blob with **no**
+row (a pulled avatar, a group photo, a relayed blob) reads as `null`, is therefore not an image by this
+test, and is screened — the safe default, and the only screen those blobs get, on the radios and the spool
+alike.
+
+What protects a recipient instead:
+
+- **Neither is offered in the Nearby room.** The composer's mic and paperclip buttons appear only in
+  DMs and groups (`MessageInput`'s `voiceEnabled` and `fileEnabled`, both off when `ChatUiState.isRoom` —
+  and the room is the *only* thing that hides either).
+  The room is the one surface that
+  floods unencrypted to strangers in range, and it is where this document's own threat model is weakest —
+  it is also the one place the image classifier screens a picture on the way out, and hard-blocks it. Unscreenable content
+  broadcast to everyone nearby is the combination worth refusing, so it is refused. That refusal was load
+  bearing twice over — the receive-side skip above and `docs/NEXT_WIRE_BREAK.md`'s first parked item both
+  assumed a room attachment is an image — until link-preview cards (§7.1) became the one other kind the
+  room originates; both now say *image or card*, and a card is screenable where audio and files are not.
+  The composer is the sender's, though, and a room attachment's MIME is its author's claim, so the receiver
+  enforces the same rule (ADR 2026-10.79j9): `RoomAttachments.admits` takes a picture, a card or a short video,
+  and anything else a room post names is dropped from its row whole in `InboundPipeline.decryptAndDeliver`,
+  so it is never pulled, described or drawn (a post that was only that attachment keeps no row at all), and `onCarriedFrame` never carries it.
+- **App packages are never sent, and archives ask before they are saved.** `FileTypes.isInstallable`
+  refuses an `.apk` at ingest — a mesh that moves app packages between strangers is a sideloading channel —
+  and `FileTypes.isRisky` puts a confirmation in front of saving an archive or an executable, saying plainly
+  that Knit cannot look inside it. Knit never offers to *open* a received file (there is no install intent
+  and no content provider serving decrypted bytes, per ADR 029), so the platform's own unknown-sources gate
+  still stands between a saved package and anything running.
+- **Block-sender.** The existing long-press → block flow is unchanged and is the real remedy, consistent
+  with the "receiver-side control is the actual protection" framing above.
+- **The Message Requests gate.** A stranger's first DM — voice note or not — is held behind the request
+  gate and raises no notification (ADR 009), so an unsolicited voice note from an unknown node cannot
+  interrupt.
+
+A voice note's transcript (ADR 2026-10.am8d, debug builds only) changes none of this. It is this phone's own
+reading of audio the person already chose to hear, written out on their tap, and it is not screened.
+
+This is a gap, recorded as one, and files widen it: an archive can hold anything and no classifier of any
+kind exists for one. If a small on-device speech classifier ever becomes practical, the hook point already
+exists: `InboundPipeline.onObtained` decrypts a landed attachment and is where the waveform
+derivation runs today, so a verdict could be cached under the same content hash the image path uses, and
+the bubble's tap-to-reveal collapse would need no new UI. Tracked in `.agents/memory/roadmap.md`.
+
+### 7.1 Link-preview cards are screened on both ends, one verdict per card
+
+A link-preview card (ADR 2026-09.n752) is an attachment whose bytes are a container rather than a picture:
+the title, description and a small picture the **sender's** phone fetched for a link in its own message.
+Both halves are text or image, so both classifiers apply, and they apply twice:
+
+- **On the sender, for the Nearby room only**, before the card is staged: `LinkPreviewService.fetchCard`
+  runs the title and description through the room's `ScopedTextModerator` gate (flagged ⇒ no card at all)
+  and the picture through `ImageScreeningService.isImageExplicit` (flagged ⇒ the card is sent without it).
+  A DM's or a group's card is not screened on the sender (ADR 2026-10.9rh6); the memo holds the unscreened
+  card so one fetch serves both. A modified client can skip this, exactly as it can skip the body's gate.
+- **On the recipient**, when the blob lands: `ImageScreeningService.screenAttachment` opens the container
+  (`LinkPreviewBlob.decodeOrNull`, which is also where a peer-supplied card is normalized and refused),
+  classifies the picture at the usual 512 px bound and the text in the receiving thread's scope, and caches
+  **one** verdict under the blob's hash — flagged if either half is. The chat has one question of an
+  attachment ("hide it?") and one place to ask it, so a flagged card hides whole behind the same tap-to-view
+  a flagged photo gets, under the same content-filter toggle. A container that does not decode gets no
+  verdict, like an image that does not decode; it renders nothing anyway. A picture whose header declares
+  more than 2048² pixels (`PEER_MAX_DECLARED_PIXELS`), which no Knit sends, is not decoded and is flagged
+  unread instead, photo, poster or card alike: it could still render, and its decode alone could cost the
+  receiver hundreds of megabytes (#399). Tapping to view it, or turning content filtering off, still does not
+  decode it: the image loader refuses a past-bound header on every surface before any decoder runs, and the bubble
+  shows the picture as unavailable (`PeerBoundDecoder`, #401).
+
+Routing is by **our own row's MIME**, never the serving peer's header: a key-less blob whose row names the
+card MIME goes to the card screen in room scope (`MeshBlobStore.ingest`), a sealed one is opened after
+decryption in `InboundPipeline.screenHeldAttachment` in DM scope, and a room card whose blob was relayed
+*before* its row arrived — which `ingest` could only try as an image, a no-op on a container — is
+screened by the same `screenHeldAttachment` when the message names it. A MIME an author claims can
+therefore route a blob *into* the stricter screen, never around one.
+
+### 7.2 Short videos are screened as pictures, frame by frame
+
+A short video (ADR 2026-10.hmfe) is pictures and sound. The pictures are screened with the image classifier, and the
+sound is not screened, like a voice note's. Three things get a verdict:
+
+- **On the sender, for the Nearby room only**: `ImageScreeningService.isVideoExplicit` classifies the poster and 12
+  frames of the encoded clip, and a flagged video is refused like a flagged room picture. A DM's or
+  a group's video is not screened on the sender (ADR 2026-10.9rh6).
+- **The poster, on the recipient, when the message arrives** (`isPosterExplicit`, from `InboundPipeline.deliverChat`,
+  after the row commits and guarded so it can never cost the receipt): the bubble shows it before the video is
+  fetched, so it is screened then. The verdict is the row's own (`messages.videoPosterFlagged`), apart from the
+  video's, so a clean poster never vouches for the frames, and it goes when the message goes.
+- **The frames, on the recipient, once the bytes are held** (`screenVideo`): a room video in `MeshBlobStore.ingest`
+  (a key-less `video/` row), a sealed one after decryption in `screenHeldAttachment`, 12 frames, flagged if any is.
+  Every frame is decoded bounded (`getScaledFrameAtTime`). Bytes with no frame to read go to `screenImage` instead,
+  so a picture labelled a video still meets the image screen. A clip longer than Knit sends
+  (`VideoAttachment.MAX_SCREENED_DURATION_MS`) is flagged without a frame decoded.
+
+The 12 frames (`VideoFrames.sample`) are one at a random instant inside each twelfth of the clip, and each is the
+exact frame there, not the keyframe nearest it (ADR 2026-10.hmfe's 2026-10-19 amendment). A received clip's keyframes
+and the instants anyone could compute were both the sender's to exploit: a clip with one clean keyframe was screened
+as that frame twelve times. Decoding on from a keyframe is why the screen stops at Knit's own length.
+
+A flagged poster or flagged frames hide the bubble behind the same tap-to-view as a flagged photo, under the same
+toggle. A video picked with "Send a file" takes the same door and meets the same screens (ADR 2026-10.hmfe's
+amendment); only an undescribed `.mp4` that arrives from an older build stays a file (§7).
+
+Both screens log every frame's score in clip order (`ImageModeration`: `outgoing video` / `incoming video … scores=`),
+so a near miss under the 0.9 threshold shows. On hardware, `VideoScreeningInstrumentedTest` checks that the 12 frames
+are 12 different moments of the clip, and screens a labelled folder of real clips (`explicit/` must be flagged,
+`clean/` must not) pushed to `/data/local/tmp/knit-screen-clips` on one device, through the real encode and the
+bundled model, writing each clip's scores to a report file in the app's external files dir. The clips never enter the
+repo, and come off the device again after the run. Hard negatives — clips an image classifier is likely to mistake
+for explicit (beaches, swimwear, wrestling, massage, kissing, dunes, dough) — make the `clean/` half. The
+debug bridge's `SENDIMG --ez video true` is the room's send screen without the UI, and `STATE` reports a receiver's
+`attachmentFlagged` and `videoPosterFlagged`.
+
+## 8. When a model crashes the process: the poison-pill
+
+Both classifiers degrade to allow-all on any **Java** failure — a missing asset, a corrupt flatbuffer,
+`UnsatisfiedLinkError`, OOM. A **native** crash inside TFLite (SIGSEGV/SIGILL on an unfamiliar SoC, an
+XNNPACK path on the first inference) is different in kind: it takes the process, and nothing in the app can
+catch it. Because the toxicity warm-up runs on every app resume and every peer arrival, a device where
+that reproduces is in a launch loop with no way out and no crash report.
+
+`moderation/ModelLoadGuard` (ADR 037) closes that. Before every touch of a model — the first in a process
+and, since ADR 2026-09.cq9z, each reload after the ten-minute idle release — it durably records a marker in
+`SettingsStore`, and clears it in a `finally` once the load *and* one inference have both come back alive. A launch that finds the marker still set therefore knows one thing only: **the process died in
+there.** It then asks the platform how (`crash/ProcessExitReasons` →
+`ActivityManager.getHistoricalProcessExitReasons`, API 30+):
+
+| what the platform says | what happens |
+| --- | --- |
+| a native fault (`REASON_CRASH_NATIVE`, or `REASON_SIGNALED` with SIGILL/SIGABRT/SIGBUS/SIGSEGV) | latched immediately |
+| an explained exit — Java crash, ANR, low memory, force-stop, package update, SIGKILL | discarded, **not** counted |
+| nothing usable (API 29, no record) | counted; two consecutive unexplained deaths latch |
+
+A record written under a different app version or OS build is discarded outright: a new version may ship a
+new model or a new LiteRT, and a ROM update may fix the driver that faulted.
+
+### What a latched device still screens
+
+This is the part worth being precise about, because it is **not** symmetrical:
+
+- **Nearby room text** — still screened, on send and on receipt. `LexicalTextFilter` runs first there and is
+  pure Kotlin.
+- **DM and group text** (screened on receipt only) — **slurs only.** `ScopedTextModerator.direct` is the slur list then the ML
+  classifier (§2: profanity is deliberately room-only), so latching the model off leaves the slur list
+  (ADR 2026-10.d62w) and nothing else: threats and sexual content go unscreened.
+- **Images, everywhere** — **not screened.** `NsfwImageModerator` has no lexical twin.
+
+None of that is new — a build whose model assets fail to load has always behaved this way — but it becomes
+a *sticky* state rather than a transient one, so the app says so rather than implying coverage it does not
+have. Diagnostics grows a row under "Problem reports" naming which screening stopped, with a reset that
+takes effect on the next start (a latched model was never loaded, so its `ModelLease` is *spent* — an
+attempt that returned nothing is permanent for the process; only a real engine is ever released and
+reloaded). The row is keyed on the latch, **not** on there being a crash report:
+a native crash captures none, which is the whole premise.
+
+Deliberately **not** done: routing `direct` through the word list when latched. Profanity screening that
+appears in private chats only sometimes, driven by an invisible flag, is a worse product state than the one
+being fixed.
+
+### Verifying it
+
+`-PmodelFaultOnLoad=segv|kill` raises the fault inside the guard, right after the marker is written. It is
+off by default in build-script source (so F-Droid's `-P`-less rebuild stays byte-identical) and forced off
+in release. The two arms test opposite things: `segv` produces the native-crash evidence that latches on
+the first strike, while `kill` sends SIGKILL — which the platform records exactly as a force-stop or a
+low-memory kill does — and is therefore the **negative control**: it must *never* latch, however many
+times it fires. (Measured on a Pixel 9 Pro XL / Android 17: `segv` → `reason=5 (APP CRASH(NATIVE))
+status=11`, latched on the next launch; `kill` → `reason=2 (SIGNALED) status=9` three times running,
+`fails` still 0.) The counting path is only reachable where the platform returns no usable record — API
+29, or a reason it does not explain.
+
+```
+./gradlew installDebug -PmodelFaultOnLoad=segv
+adb shell am broadcast -a org.lattice.debug.MODEL -p org.lattice   # journal, residency + last exit record
+adb shell am broadcast -a org.lattice.debug.MODEL -p org.lattice --ez reset true
+adb shell am broadcast -a org.lattice.debug.MODEL -p org.lattice --ez unload true   # release both engines now
+adb shell dumpsys activity exit-info org.lattice                        # what the ROM actually reports
+```

@@ -6,20 +6,47 @@ import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import org.lattice.data.message.ConversationKind
 import org.lattice.identity.Alias
+import org.lattice.notifications.NotifConversation
+import org.lattice.notifications.NotifFace
 import org.lattice.notifications.NotifMessage
 import org.lattice.notifications.NotificationHistory
 import org.lattice.notifications.incomingNotification
 import org.lattice.notifications.mentionNotification
+import org.lattice.notifications.openToChatNames
 import org.lattice.notifications.summaryCounts
 
 class NotificationTest {
+    @Test
+    fun conversationsCompareTheirFacesByContent() {
+        // The hand-written equals must reach into each face's bytes, or two renders of the same cluster differ.
+        fun conv(bytes: ByteArray) =
+            NotifConversation(
+                "g-1",
+                "Crew",
+                null,
+                ConversationKind.GROUP,
+                faces = listOf(NotifFace("a", "Ada", bytes), NotifFace("b", "Bea", null)),
+            )
+        assertEquals(conv(byteArrayOf(1, 2)), conv(byteArrayOf(1, 2)))
+        assertEquals(conv(byteArrayOf(1, 2)).hashCode(), conv(byteArrayOf(1, 2)).hashCode())
+        assertNotEquals(conv(byteArrayOf(1, 2)), conv(byteArrayOf(1, 3)))
+    }
+
     private val bobAvatar = byteArrayOf(1, 2, 3, 4)
 
     private fun msg(
         id: String,
         conversationId: String = "nearby",
     ) = NotifMessage(senderId = id, senderName = id, body = "hi $id", sentAt = 0L, conversationId = conversationId, avatarBytes = null)
+
+    @Test
+    fun openToChatNamesPrintsTwoAndFoldsTheRest() {
+        assertEquals(listOf("Sam") to 0, openToChatNames(listOf("Sam")))
+        assertEquals(listOf("Sam", "Dani") to 0, openToChatNames(listOf("Sam", "Dani")))
+        assertEquals(listOf("Sam", "Dani") to 3, openToChatNames(listOf("Sam", "Dani", "Theo", "Priya", "Lena")))
+    }
 
     @Test
     fun historyKeepsOnlyMostRecentInOrder() {
@@ -56,6 +83,18 @@ class NotificationTest {
         assertEquals(listOf("b"), history.snapshot().map { it.senderId })
         // Removing a conversation with nothing buffered reports no change.
         assertFalse(history.remove("x"))
+    }
+
+    @Test
+    fun historyRemoveKeyDropsOnlyThatLine() {
+        val history = NotificationHistory(capacity = 8)
+        history.add(msg("a"))
+        history.add(msg("b").copy(key = "reaction:m1:b"))
+        history.add(msg("c").copy(key = "reaction:m1:c"))
+
+        assertTrue(history.removeKey("reaction:m1:b"))
+        assertEquals(listOf("a", "c"), history.snapshot().map { it.senderId })
+        assertFalse(history.removeKey("reaction:m1:b"))
     }
 
     @Test
@@ -117,6 +156,23 @@ class NotificationTest {
                 conversationId = "node123",
             )
         assertEquals(expectedAlias, blankNamed?.senderName)
+    }
+
+    /** The caller resolves the collision-aware label (ADR 058); the builder passes it through untouched. */
+    @Test
+    fun incomingNotificationPassesACollisionAwareLabelThroughVerbatim() {
+        val label = "Bob (${Alias.aliasFor("bob")})"
+        val result =
+            incomingNotification(
+                senderId = "bob",
+                body = "hi",
+                sentAt = 1L,
+                selfId = "me",
+                peerName = label,
+                peerAvatarBytes = null,
+                conversationId = "bob",
+            )
+        assertEquals(label, result?.senderName)
     }
 
     @Test

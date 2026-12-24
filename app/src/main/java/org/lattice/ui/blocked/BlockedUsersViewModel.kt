@@ -9,7 +9,6 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import org.lattice.data.PeerRepository
 import org.lattice.data.settings.SettingsStore
-import org.lattice.identity.displayNameFor
 
 /** A blocked person resolved to a display name + avatar for the management list. */
 data class BlockedUser(
@@ -20,8 +19,10 @@ data class BlockedUser(
 
 /**
  * Backs the "Blocked users" screen: the blocked node ids ([SettingsStore.blockedNodeIds]) joined with
- * cached peer profiles for names/avatars, plus an [unblock] action. Nothing here touches the mesh —
- * unblocking just removes the id, and the (never-deleted) message history reappears reactively.
+ * cached peer profiles for names/avatars, plus an [unblock] action. Nothing here calls the mesh: unblocking
+ * removes the id, the (never-deleted) message history reappears reactively, and `mesh/BlockListWatch`
+ * sees the change and applies the person's held profile again (ADR 2026-11.nsbf). The name shown is the one
+ * they had at the block, and the face the monogram, until then.
  */
 class BlockedUsersViewModel(
     private val settings: SettingsStore,
@@ -30,15 +31,14 @@ class BlockedUsersViewModel(
     val blocked: StateFlow<List<BlockedUser>> =
         combine(
             settings.blockedNodeIds,
-            peers.observePeers(),
-        ) { blockedIds, peerList ->
-            val byNode = peerList.associateBy { it.nodeId }
+            peers.observeDirectory(),
+        ) { blockedIds, directory ->
             blockedIds
                 .map { id ->
                     BlockedUser(
                         nodeId = id,
-                        displayName = displayNameFor(byNode[id]?.name, id),
-                        avatarHash = byNode[id]?.avatarHash,
+                        displayName = directory.label(id).text,
+                        avatarHash = directory.faceHash(id),
                     )
                 }.sortedBy { it.displayName.lowercase() }
         }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())

@@ -1,5 +1,7 @@
 package org.lattice.ui.smsrequests
 
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -37,6 +39,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
@@ -45,6 +48,8 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import org.koin.androidx.compose.koinViewModel
 import org.lattice.R
+import org.lattice.mesh.sms.hasAllSmsPermissions
+import org.lattice.mesh.sms.requiredSmsPermissions
 import org.lattice.ui.components.Avatar
 import org.lattice.ui.preview.KnitPreview
 
@@ -60,6 +65,11 @@ fun SmsRequestsScreen(
     onBack: () -> Unit,
     viewModel: SmsRequestsViewModel = koinViewModel(),
 ) {
+    // Asked for here, where they are first needed: onboarding knows only the radios.
+    val context = LocalContext.current
+    val askForSms = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {}
+    LaunchedEffect(Unit) { if (!hasAllSmsPermissions(context)) askForSms.launch(requiredSmsPermissions()) }
+
     val requests by viewModel.requests.collectAsStateWithLifecycle()
     val initiateResult by viewModel.initiateResult.collectAsStateWithLifecycle()
     val acceptResult by viewModel.acceptResult.collectAsStateWithLifecycle()
@@ -231,7 +241,7 @@ private fun SmsRequestRowItem(
                 .padding(start = 16.dp, top = 8.dp, end = 4.dp, bottom = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Avatar(avatarHash = row.avatarHash, name = row.title, size = 44.dp)
+        Avatar(avatarHash = row.avatarHash, name = row.title, nodeId = row.nodeId, size = 44.dp)
         Spacer(Modifier.width(12.dp))
         Column(modifier = Modifier.weight(1f)) {
             Text(

@@ -10,11 +10,13 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import org.lattice.identity.NodeId
 import org.lattice.mesh.FakeLoopTransport
 import org.lattice.mesh.InboundFrame
 import org.lattice.mesh.KeyExchange
 import org.lattice.mesh.MeshRouter
 import org.lattice.mesh.Peer
+import org.lattice.mesh.protocol.FrameId
 import org.lattice.mesh.protocol.FrameType
 import org.lattice.mesh.protocol.KeyReqContent
 import org.lattice.mesh.protocol.ProfileContent
@@ -38,32 +40,44 @@ class KeyExchangeTest {
     private class Node(
         val id: String,
         scope: CoroutineScope,
-        val blocked: Set<String> = emptySet(),
         maxMissing: Int = 256,
         maxWanters: Int = 256,
         maxIdsPerReq: Int = 128,
         maxRequestIds: Int = 128,
         missingTtlMs: Long = 30 * 60_000L,
+        // The pin store's signed profiles (ADR 2026-09.g64k); empty unless a test gives the node a pin it
+        // survived a restart with.
+        stored: Map<String, WireEnvelope> = emptyMap(),
+        maxCached: Int = 1_024,
+        maxProfileSignedBytes: Int = 8_192,
         val clock: () -> Long,
     ) {
         val transport = FakeLoopTransport(id)
         val pinned = ConcurrentHashMap<String, WireEnvelope>()
         val received = CopyOnWriteArrayList<InboundFrame>()
+
+        // Every node id a cache miss read from the pin store, in order.
+        val storeReads = CopyOnWriteArrayList<String>()
         val exchange =
             KeyExchange(
                 transport = transport,
                 selfId = { id },
                 signRaw = { byteArrayOf(SIG_MARKER) },
-                isBlocked = { it in blocked },
                 now = clock,
                 maxMissing = maxMissing,
                 maxWanters = maxWanters,
                 maxIdsPerReq = maxIdsPerReq,
                 maxRequestIds = maxRequestIds,
                 missingTtlMs = missingTtlMs,
+                storedProfile = {
+                    storeReads += it
+                    stored[it]
+                },
+                maxProfileSignedBytes = maxProfileSignedBytes,
+                maxCached = maxCached,
             )
         private val router =
-            MeshRouter(transport, scope) { wire, env, fromNodeId ->
+            MeshRouter(transport, scope) { wire, env, fromNodeId, _, _, _ ->
                 when (env.type) {
                     FrameType.KEY_REQ -> {
                         WireCodec.decodePayload<KeyReqContent>(env.payload)?.let { exchange.onRequest(it.nodeIds, fromNodeId) }
@@ -87,7 +101,7 @@ class KeyExchangeTest {
     @Test
     fun wantEmitsSignedPointToPointRequestForMissingKey() =
         runTest(UnconfinedTestDispatcher()) {
-            var clock = 0L
+            val clock = 0L
             val r = Node("r", backgroundScope) { clock }
             val n = Node("n", backgroundScope) { clock }
             r.transport.connect(n.transport)
@@ -123,17 +137,16 @@ class KeyExchangeTest {
         }
 
     @Test
-    fun selfBlockedAndAlreadyHeldKeysAreNotRequested() =
+    fun selfAndAlreadyHeldKeysAreNotRequested() =
         runTest(UnconfinedTestDispatcher()) {
-            var clock = 0L
-            val r = Node("r", backgroundScope, blocked = setOf("blocked")) { clock }
+            val clock = 0L
+            val r = Node("r", backgroundScope) { clock }
             val n = Node("n", backgroundScope) { clock }
             r.transport.connect(n.transport)
             r.start(backgroundScope)
             n.start(backgroundScope)
 
             r.exchange.want("r") // our own id
-            r.exchange.want("blocked") // a blocked peer — we drop its frames anyway
             r.exchange.onProfilePinned("cached", profileWire("cached", "K")) // now held
             r.exchange.want("cached") // already cached
 
@@ -145,8 +158,8 @@ class KeyExchangeTest {
         runTest(UnconfinedTestDispatcher()) {
             // Topology: a — b — c. b holds a's profile (it's a's direct neighbor); c, two hops from a, is
             // missing a's key — the exact field gap this recovers.
-            var clock = 0L
-            val a = Node("a", backgroundScope) { clock }
+            val clock = 0L
+            val a = Node(A, backgroundScope) { clock }
             val b = Node("b", backgroundScope) { clock }
             val c = Node("c", backgroundScope) { clock }
             a.transport.connect(b.transport)
@@ -155,11 +168,51 @@ class KeyExchangeTest {
             b.start(backgroundScope)
             c.start(backgroundScope)
 
-            b.exchange.onProfilePinned("a", profileWire("a", "KEY_A"))
+            b.exchange.onProfilePinned(A, profileWire(A, "KEY_A"))
 
-            c.exchange.want("a")
+            c.exchange.want(A)
 
-            assertEquals("KEY_A", pinnedKeyOf(c, "a"))
+            assertEquals("KEY_A", pinnedKeyOf(c, A))
+        }
+
+    @Test
+    fun aHolderWhoseCacheARestartEmptiedAnswersFromItsPinStore() =
+        runTest(UnconfinedTestDispatcher()) {
+            // a — b — c again, but b has restarted since it pinned a: nothing in its cache, only the signed
+            // frame its pin came from. c's request is answered from there, and b asks nobody else for it.
+            val clock = 0L
+            val a = Node(A, backgroundScope) { clock }
+            val b = Node("b", backgroundScope, stored = mapOf(A to profileWire(A, "KEY_A"))) { clock }
+            val c = Node("c", backgroundScope) { clock }
+            a.transport.connect(b.transport)
+            b.transport.connect(c.transport)
+            a.start(backgroundScope)
+            b.start(backgroundScope)
+            c.start(backgroundScope)
+
+            c.exchange.want(A)
+
+            assertEquals("KEY_A", pinnedKeyOf(c, A))
+            assertEquals("b answered from its store, so recursed to no one", 0, a.keyRequestsReceived().size)
+        }
+
+    @Test
+    fun serveKeyHandsTheStoredProfileOverPointToPointAndNothingWhenNoneIsHeld() =
+        runTest(UnconfinedTestDispatcher()) {
+            val clock = 0L
+            val b = Node("b", backgroundScope, stored = mapOf(A to profileWire(A, "KEY_A"))) { clock }
+            val c = Node("c", backgroundScope) { clock }
+            b.transport.connect(c.transport)
+            b.start(backgroundScope)
+            c.start(backgroundScope)
+
+            assertTrue(b.exchange.serveKey(A, Peer("c")))
+            assertFalse("no key held for z", b.exchange.serveKey("z", Peer("c")))
+
+            val served = c.received.filter { it.envelope.type == FrameType.PROFILE }
+            assertEquals(listOf(A), served.map { it.envelope.senderId })
+            assertFalse("a served key must never be flooded", served.single().wire.relay)
+            assertEquals("KEY_A", pinnedKeyOf(c, A))
         }
 
     @Test
@@ -167,8 +220,8 @@ class KeyExchangeTest {
         runTest(UnconfinedTestDispatcher()) {
             // Topology: a — b — c — d. Only b holds a's profile; d (three hops away, via c which also lacks it)
             // recovers it through the same hop-by-hop recursion as a blob pull.
-            var clock = 0L
-            val a = Node("a", backgroundScope) { clock }
+            val clock = 0L
+            val a = Node(A, backgroundScope) { clock }
             val b = Node("b", backgroundScope) { clock }
             val c = Node("c", backgroundScope) { clock }
             val d = Node("d", backgroundScope) { clock }
@@ -180,18 +233,18 @@ class KeyExchangeTest {
             c.start(backgroundScope)
             d.start(backgroundScope)
 
-            b.exchange.onProfilePinned("a", profileWire("a", "KEY_A"))
+            b.exchange.onProfilePinned(A, profileWire(A, "KEY_A"))
 
-            d.exchange.want("a")
+            d.exchange.want(A)
 
-            assertEquals("d recovers a's key via c→b", "KEY_A", pinnedKeyOf(d, "a"))
-            assertEquals("c caches a's key in transit", "KEY_A", pinnedKeyOf(c, "a"))
+            assertEquals("d recovers a's key via c→b", "KEY_A", pinnedKeyOf(d, A))
+            assertEquals("c caches a's key in transit", "KEY_A", pinnedKeyOf(c, A))
         }
 
     @Test
     fun newNeighborIsAskedForEveryOutstandingMissingKey() =
         runTest(UnconfinedTestDispatcher()) {
-            var clock = 0L
+            val clock = 0L
             val r = Node("r", backgroundScope) { clock }
             val n = Node("n", backgroundScope) { clock }
             r.start(backgroundScope)
@@ -211,7 +264,7 @@ class KeyExchangeTest {
     @Test
     fun missingGlobalCapEvictsOldestFirst() =
         runTest(UnconfinedTestDispatcher()) {
-            var clock = 0L
+            val clock = 0L
             val r = Node("r", backgroundScope, maxMissing = 2) { clock }
             val n = Node("n", backgroundScope) { clock }
             r.start(backgroundScope)
@@ -267,7 +320,7 @@ class KeyExchangeTest {
     @Test
     fun newNeighborBatchIsChunkedUnderThePayloadLimit() =
         runTest(UnconfinedTestDispatcher()) {
-            var clock = 0L
+            val clock = 0L
             val r = Node("r", backgroundScope, maxIdsPerReq = 2) { clock }
             val n = Node("n", backgroundScope) { clock }
             r.start(backgroundScope)
@@ -292,7 +345,7 @@ class KeyExchangeTest {
     @Test
     fun retryMissingChunksBatches() =
         runTest(UnconfinedTestDispatcher()) {
-            var clock = 0L
+            val clock = 0L
             val r = Node("r", backgroundScope, maxIdsPerReq = 2) { clock }
             val n = Node("n", backgroundScope) { clock }
             r.start(backgroundScope)
@@ -315,7 +368,7 @@ class KeyExchangeTest {
     fun onRequestCapsInboundIds() =
         runTest(UnconfinedTestDispatcher()) {
             // A hostile peer sends more ids than we'll process; only the first maxRequestIds are recursed.
-            var clock = 0L
+            val clock = 0L
             val r = Node("r", backgroundScope, maxRequestIds = 2) { clock }
             val holder = Node("holder", backgroundScope) { clock }
             r.transport.connect(holder.transport)
@@ -338,7 +391,7 @@ class KeyExchangeTest {
         runTest(UnconfinedTestDispatcher()) {
             // Raw peers (no KeyExchange/router) so r's recursive want() doesn't loop back and re-populate the
             // evicted wanters key — we only observe what r serves once each profile is pinned.
-            var clock = 0L
+            val clock = 0L
             val r = Node("r", backgroundScope, maxWanters = 2) { clock }
             r.start(backgroundScope)
             val peers =
@@ -367,6 +420,67 @@ class KeyExchangeTest {
             assertTrue("k3 survived the cap → served to p3", servedProfile(peers.getValue("p3"), "k3"))
         }
 
+    @Test
+    fun theCacheHoldsAtMostItsBoundAndAnEvictedProofRefillsFromThePinStore() =
+        runTest(UnconfinedTestDispatcher()) {
+            // #234: least recently used out first; a miss costs one read of the pin store.
+            val k1 = profileWire("k1", "K1")
+            val k2 = profileWire("k2", "K2")
+            val b = Node("b", backgroundScope, stored = mapOf("k1" to k1, "k2" to k2), maxCached = 2) { 0L }
+            val c = Node("c", backgroundScope) { 0L }
+            b.transport.connect(c.transport)
+            b.start(backgroundScope)
+            c.start(backgroundScope)
+            b.exchange.onProfilePinned("k1", k1)
+            b.exchange.onProfilePinned("k2", k2)
+            assertTrue("a hit, which makes k1 the most recently used", b.exchange.serveKey("k1", Peer("c")))
+            b.exchange.onProfilePinned("k3", profileWire("k3", "K3"))
+            assertEquals(2, b.exchange.cachedCount())
+            assertEquals("nothing read the store yet", emptyList<String>(), b.storeReads)
+
+            assertTrue("k1 stayed: it was used after k2", b.exchange.serveKey("k1", Peer("c")))
+            assertEquals(emptyList<String>(), b.storeReads)
+            assertTrue("k2 fell out, and its pin store still proves it", b.exchange.serveKey("k2", Peer("c")))
+            assertEquals(listOf("k2"), b.storeReads)
+            assertEquals(2, b.exchange.cachedCount())
+        }
+
+    @Test
+    fun aProofIsDroppedWithThePinTheSweepEvicted() =
+        runTest(UnconfinedTestDispatcher()) {
+            val b = Node("b", backgroundScope) { 0L }
+            b.start(backgroundScope)
+            b.exchange.onProfilePinned("k1", profileWire("k1", "K1"))
+            b.exchange.onProfilePinned("k2", profileWire("k2", "K2"))
+
+            b.exchange.forget(listOf("k1"))
+
+            assertEquals(1, b.exchange.cachedCount())
+            assertFalse("the store dropped it with its pin, and so does the cache", b.exchange.serveKey("k1", Peer("c")))
+            assertTrue(b.exchange.serveKey("k2", Peer("c")))
+        }
+
+    @Test
+    fun aProofOverTheProfileCapIsNeitherCachedNorServed() =
+        runTest(UnconfinedTestDispatcher()) {
+            // A build before the cap may have stored one; and a pin of one is cached by nothing.
+            val long = profileWire(A, "KEY_A")
+            val b = Node("b", backgroundScope, stored = mapOf(A to long), maxProfileSignedBytes = long.signed.size - 1) { 0L }
+            val c = Node("c", backgroundScope) { 0L }
+            b.transport.connect(c.transport)
+            b.start(backgroundScope)
+            c.start(backgroundScope)
+
+            assertFalse(b.exchange.serveKey(A, Peer("c")))
+            b.exchange.onRequest(listOf(A), "c")
+            b.exchange.onProfilePinned(A, long)
+            assertEquals(0, b.exchange.cachedCount())
+            assertTrue("nothing went to c", c.received.none { it.envelope.type == FrameType.PROFILE })
+
+            val atCap = Node("d", backgroundScope, stored = mapOf(A to long), maxProfileSignedBytes = long.signed.size) { 0L }
+            assertTrue("exactly the cap is served", atCap.exchange.serveKey(A, Peer("c")))
+        }
+
     private fun pinnedKeyOf(
         node: Node,
         nodeId: String,
@@ -384,7 +498,7 @@ class KeyExchangeTest {
         val env =
             RelayEnvelope(
                 type = FrameType.PROFILE,
-                id = "profile-$nodeId",
+                id = FrameId.profileId(nodeId, 0L),
                 senderId = nodeId,
                 payload = WireCodec.encodePayload(ProfileContent(name = nodeId, status = "", pubKey = pubKey)),
             )
@@ -393,5 +507,9 @@ class KeyExchangeTest {
 
     private companion object {
         const val SIG_MARKER: Byte = 0x5A
+
+        // The node whose key is asked for, under a real node id: a profile frame from any other id is refused at the
+        // router's door (`FrameId.admits`, #178).
+        val A = NodeId.derive("a")
     }
 }

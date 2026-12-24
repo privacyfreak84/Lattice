@@ -19,12 +19,12 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
+import androidx.compose.material.icons.filled.Code
 import androidx.compose.material.icons.filled.Coffee
 import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.filled.VolunteerActivism
-import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -43,6 +43,7 @@ import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import org.lattice.R
 import org.lattice.ui.PLAY_LISTING_URL
+import org.lattice.ui.components.BarTitle
 import org.lattice.ui.openUrl
 import org.lattice.ui.preview.KnitPreview
 import org.lattice.ui.shareText
@@ -56,7 +57,6 @@ import org.lattice.ui.shareText
  * Platforms are data-driven via [DONATION_PLATFORMS]; adding another (Buy Me a Coffee, etc.) is a
  * single list entry with nothing else to change.
  */
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun DonateScreen(
     onBack: () -> Unit,
@@ -76,7 +76,7 @@ fun DonateScreen(
                         )
                     }
                 },
-                title = { Text(stringResource(R.string.donate_title)) },
+                title = { BarTitle(stringResource(R.string.donate_title)) },
             )
         },
     ) { padding ->
@@ -131,11 +131,16 @@ private data class DonationPlatform(
 
 private val DONATION_PLATFORMS =
     listOf(
-        DonationPlatform(R.string.donate_kofi, Icons.Filled.Coffee, "https://ko-fi.com/zaventh"),
+        DonationPlatform(R.string.donate_kofi, Icons.Filled.Coffee, "https://ko-fi.com/knit"),
         DonationPlatform(
             R.string.donate_liberapay,
             Icons.Filled.VolunteerActivism,
             "https://liberapay.com/zaventh/",
+        ),
+        DonationPlatform(
+            R.string.donate_github_sponsors,
+            Icons.Filled.Code,
+            "https://github.com/sponsors/getknit",
         ),
         // Add Buy Me a Coffee etc. here later — nothing else changes.
     )

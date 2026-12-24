@@ -92,8 +92,8 @@ object AppLockManager {
         }
 
     fun reset(ctx: Context) {
-        runCatching { keystore().deleteEntry(KEY_ALIAS) }
-        runCatching { tokenFile(ctx).delete() }
+        val _ = runCatching { keystore().deleteEntry(KEY_ALIAS) }
+        val _ = runCatching { tokenFile(ctx).delete() }
     }
 
     private fun tokenFile(ctx: Context) = File(ctx.filesDir, TOKEN_FILE)

@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- What a build with the parked SMS carrier plane adds to the manifest (org.lattice.mesh.sms.SmsTransport,
+     .agents/context/sms-transport.md). Not a source set: the build adds this file to a variant only under
+     `-PsmsPlane=true`, so an ordinary Lattice build never asks for the SMS permissions.
+
+     Deliberately just SEND_SMS and RECEIVE_SMS, never the default-SMS-app role: a non-default holder gets a copy of
+     incoming SMS while the phone's own texting app keeps working untouched. The telephony feature is not required, so
+     a Wi-Fi-only device still installs. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <uses-permission android:name="android.permission.SEND_SMS" />
+    <uses-permission android:name="android.permission.RECEIVE_SMS" />
+    <uses-feature android:name="android.hardware.telephony" android:required="false" />
+
+</manifest>

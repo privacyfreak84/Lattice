@@ -30,6 +30,9 @@ TEXT = (
     ("app_getknit_knit", "org_lattice"),
     ("KnitDatabase", "LatticeDatabase"),
 )
+# Knit keeps its screenshot references in Git LFS. GitHub refuses a push that names LFS objects this repository does not
+# hold, and Lattice's pictures differ from Knit's anyway, so a pointer is left out of the snapshot.
+LFS_POINTER = b"version https://git-lfs.github.com/spec/"
 IMPORT = re.compile(r"^import [^\n]+$")
 # ktlint's order for this code style: everything else, then java, javax, kotlin, then aliases.
 LAST = ("java.", "javax.", "kotlin.")
@@ -66,6 +69,7 @@ def main():
     if any(out.iterdir()):
         sys.exit(f"{out} is not empty")
     tar = subprocess.run(["git", "-C", knit, "archive", commit], check=True, capture_output=True).stdout
+    skipped = 0
     with tarfile.open(fileobj=io.BytesIO(tar)) as archive:
         for member in archive:
             target = (out / rename(member.name, PATHS)).resolve()
@@ -80,6 +84,9 @@ def main():
                 target.symlink_to(rename(member.linkname, PATHS))
                 continue
             data = archive.extractfile(member).read()
+            if data.startswith(LFS_POINTER):
+                skipped += 1
+                continue
             if b"\0" not in data:
                 try:
                     text = rename(data.decode("utf-8"), TEXT)
@@ -89,6 +96,7 @@ def main():
                     data = (sort_imports(text) if target.suffix == ".kt" else text).encode("utf-8")
             target.write_bytes(data)
             target.chmod(0o755 if member.mode & 0o100 else 0o644)
+    print(f"left out {skipped} Git LFS pointers")
 
 
 if __name__ == "__main__":

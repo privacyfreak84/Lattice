@@ -1,3 +1,5 @@
+@file:OptIn(ExperimentalCoroutinesApi::class) // UnconfinedTestDispatcher / setMain / advanceUntilIdle are experimental kotlinx APIs
+
 package org.lattice.ui.blocked
 
 import io.mockk.coEvery
@@ -5,7 +7,9 @@ import io.mockk.coVerify
 import io.mockk.every
 import io.mockk.mockk
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.advanceUntilIdle
@@ -19,6 +23,7 @@ import org.junit.Test
 import org.lattice.data.PeerRepository
 import org.lattice.data.peer.PeerEntity
 import org.lattice.data.settings.SettingsStore
+import org.lattice.ui.directoryOf
 import org.lattice.ui.peer
 
 class BlockedUsersViewModelTest {
@@ -32,7 +37,7 @@ class BlockedUsersViewModelTest {
     fun setUp() {
         Dispatchers.setMain(UnconfinedTestDispatcher())
         every { settings.blockedNodeIds } returns blockedFlow
-        every { peers.observePeers() } returns peersFlow
+        every { peers.observeDirectory() } returns peersFlow.map { directoryOf(it) }
     }
 
     @After

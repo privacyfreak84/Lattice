@@ -1,6 +1,6 @@
 <!--
 Bug report for Knit. Please search existing issues first.
-Note: Knit is a best-effort hobby project shipped as-is — issues are welcome but may not be
+Note: Knit is a best-effort project shipped as-is — issues are welcome but may not be
 triaged, answered, or fixed on any timeline (see CONTRIBUTING.md).
 Do NOT report security vulnerabilities here — see SECURITY.md for private disclosure.
 -->
@@ -34,5 +34,5 @@ Do NOT report security vulnerabilities here — see SECURITY.md for private disc
 
 <!--
 adb logcat excerpts, screenshots, or a mesh-state dump if relevant. Debug builds expose a headless
-bridge (e.g. `adb shell am broadcast -a app.getknit.knit.debug.STATE`) — see AGENTS.md.
+bridge (e.g. `adb shell am broadcast -a org.lattice.debug.STATE`) — see AGENTS.md.
 -->

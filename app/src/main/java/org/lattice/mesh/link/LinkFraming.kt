@@ -1,5 +1,6 @@
 package org.lattice.mesh.link
 
+import kotlinx.serialization.EncodeDefault
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import java.io.EOFException
@@ -51,6 +52,43 @@ internal object LinkFraming {
          * replaces push-all (see `docs/DIGEST_PULL_REATTACH.md`).
          */
         DIGEST(7),
+
+        /**
+         * A link proof (ADR 2026-11.264w): the 128-byte `sigPub ‖ hpkePub ‖ signature` payload of
+         * [org.lattice.mesh.crypto.LinkProof], read once right after the HELLOs by [LinkHandshake] and ignored on
+         * a live link, as a stray HELLO is. Written only to a peer whose HELLO carries
+         * [org.lattice.mesh.protocol.Protocol.CAP_LINK_PROOF]: every build before it throws on an unknown tag
+         * ([read]) and drops the link.
+         */
+        PROOF(8),
+
+        /**
+         * The sender's next advertised tag (ADR 2026-11.xp6d, knit-next #285): exactly [TAG_NEXT_BYTES], the Bluetooth
+         * advert bytes 1–16 it will air after its next rotation, so a linked reader recognises it before any link. Any
+         * other length is a framing error ([read] throws, and the link drops, as for a desynced length). Written only to
+         * a proven link whose HELLO carries `Protocol.CAP_BLIND_ADVERT`: every build before it throws on an unknown tag
+         * and drops the link. Read by the Bluetooth plane only; a plane that reads no tags ignores it.
+         */
+        TAG_NEXT(9),
+
+        /**
+         * A sealed link's opening record (#286): exactly [KEY_SHARE_BYTES], the sender's ephemeral X25519 public key
+         * ([org.lattice.mesh.crypto.LinkSeal]), fresh for every connection attempt. Each side writes one, as its first
+         * record, and only on a link the dialer opened in the sealed form — chosen from the peer's advert flag or Wi-Fi
+         * Aware SSI caps, which only a build carrying `Protocol.CAP_LINK_SEAL` airs: every build before it throws on an
+         * unknown tag and drops the link. Any other length throws [SealFramingException] from the header, before the
+         * payload is read. Never valid inside a seal.
+         */
+        KEY_SHARE(10),
+
+        /**
+         * One AES-256-GCM frame of a sealed link (#286): `ciphertext ‖ tag(16)` of 1 to 65,536 plaintext bytes, so its
+         * length is [SEALED_MIN_BYTES]..[SEALED_MAX_BYTES]; anything else throws [SealFramingException] from the header.
+         * After the two [KEY_SHARE]s every record either side writes is one of these, and the plaintexts, concatenated in
+         * counter order, are the ordinary record stream ([org.lattice.mesh.link.SealedLinkSocket]). Written only on a
+         * link opened in the sealed form, as [KEY_SHARE] is. Never valid inside a seal.
+         */
+        SEALED(11),
         ;
 
         companion object {
@@ -84,6 +122,30 @@ internal object LinkFraming {
      */
     const val FILE_CHUNK_BYTES = 16 * 1024
 
+    /** A [Type.TAG_NEXT] record's payload: one advertised form, the 16 bytes of a Bluetooth advert's bytes 1–16. */
+    const val TAG_NEXT_BYTES = 16
+
+    /** A [Type.KEY_SHARE] record's payload: one raw X25519 public key. */
+    const val KEY_SHARE_BYTES = 32
+
+    /** The shortest [Type.SEALED] payload: one plaintext byte and the 16-byte GCM tag. */
+    const val SEALED_MIN_BYTES = 1 + 16
+
+    /** The longest [Type.SEALED] payload: 65,536 plaintext bytes and the 16-byte GCM tag. */
+    const val SEALED_MAX_BYTES = 65_536 + 16
+
+    /** One [Type.TAG_NEXT] record for [tag] (exactly [TAG_NEXT_BYTES]; a caller's bug otherwise). */
+    fun encodeTagNext(tag: ByteArray): ByteArray {
+        require(tag.size == TAG_NEXT_BYTES) { "a tag-next payload is $TAG_NEXT_BYTES bytes" }
+        return encode(Type.TAG_NEXT, tag)
+    }
+
+    /** One [Type.KEY_SHARE] record for [publicKey] (exactly [KEY_SHARE_BYTES]; a caller's bug otherwise). */
+    fun encodeKeyShare(publicKey: ByteArray): ByteArray {
+        require(publicKey.size == KEY_SHARE_BYTES) { "a key share is $KEY_SHARE_BYTES bytes" }
+        return encode(Type.KEY_SHARE, publicKey)
+    }
+
     /** Encodes one record: `[type][big-endian length][payload]`. */
     fun encode(
         type: Type,
@@ -115,11 +177,38 @@ internal object LinkFraming {
     fun read(input: InputStream): Message? {
         val tagByte = input.read()
         if (tagByte == -1) return null // clean EOF at a record boundary
+        return readAfterTag(tagByte, input)
+    }
+
+    /**
+     * The rest of the record whose leading byte [tagByte] the caller already read from [input]: the sealed handshake
+     * reads the tag alone first, so it can tell "another record where a key share belongs" (a failed seal) from a stream
+     * that ended or timed out (no reply) without reading what follows. Throws as [read] does.
+     */
+    fun readAfterTag(
+        tagByte: Int,
+        input: InputStream,
+    ): Message {
         val type = Type.fromTag(tagByte.toByte()) ?: throw IOException("unknown record type $tagByte")
         val len = ByteBuffer.wrap(readFully(input, LENGTH_BYTES)).int
-        if (len < 0 || len > MAX_PAYLOAD_BYTES) throw IOException("record length $len out of range")
+        checkSealLength(type, len)
+        // A fixed-size record of any other length is a desynced or hostile stream, as an out-of-range length is.
+        val fixed = type == Type.TAG_NEXT && len != TAG_NEXT_BYTES
+        if (len !in 0..MAX_PAYLOAD_BYTES || fixed) throw IOException("record type $tagByte length $len out of range")
         val payload = if (len == 0) EMPTY else readFully(input, len)
         return Message(type, payload)
+    }
+
+    /** A [Type.KEY_SHARE] or [Type.SEALED] header whose length is out of its range: a failed seal, read before the payload. */
+    fun checkSealLength(
+        type: Type,
+        len: Int,
+    ) {
+        when (type) {
+            Type.KEY_SHARE -> if (len != KEY_SHARE_BYTES) throw SealFramingException("key share length $len")
+            Type.SEALED -> if (len !in SEALED_MIN_BYTES..SEALED_MAX_BYTES) throw SealFramingException("sealed frame length $len")
+            else -> Unit
+        }
     }
 
     /** Reads exactly [n] bytes, or throws [EOFException] if the stream ends mid-record. */
@@ -149,8 +238,22 @@ internal object LinkFraming {
 
     fun encodeFileHeader(header: FileHeaderWire): ByteArray = json.encodeToString(header).encodeToByteArray()
 
-    fun decodeFileHeader(payload: ByteArray): FileHeaderWire? =
-        runCatching { json.decodeFromString<FileHeaderWire>(payload.decodeToString()) }.getOrNull()
+    /**
+     * The header, or null when it is not one. A header whose [FileHeaderWire.size] will not decode (a string, a
+     * fraction, out of range) is read without it: the size is only a label, and a failed decode aborts the file
+     * that follows, so only the fields the receiver routes on may cost the transfer (#115). [FileHeaderWire.offset]
+     * is one of those: it says where the bytes go, so one that will not decode refuses the file (#116).
+     */
+    fun decodeFileHeader(payload: ByteArray): FileHeaderWire? {
+        val text = payload.decodeToString()
+        return runCatching { json.decodeFromString<FileHeaderWire>(text) }.getOrNull()
+            ?: runCatching {
+                json
+                    .decodeFromString<FileHeaderCore>(
+                        text,
+                    ).let { FileHeaderWire(it.kind, it.key, it.mime, offset = it.offset) }
+            }.getOrNull()
+    }
 
     fun encodeDigest(digest: DigestWire): ByteArray = json.encodeToString(digest).encodeToByteArray()
 
@@ -159,14 +262,47 @@ internal object LinkFraming {
 }
 
 /**
+ * A [LinkFraming.Type.KEY_SHARE] or [LinkFraming.Type.SEALED] header whose length is out of range (#286): bytes that
+ * arrived and were wrong, so a caller counts it as a failed seal rather than a missing reply or a dead socket. Carries the
+ * length only, never a byte of payload.
+ */
+class SealFramingException(
+    message: String,
+) : IOException(message)
+
+/**
  * Sent as the [LinkFraming.Type.FILE_HEADER] record ahead of a file's chunks so the receiver can route
- * it: [kind] (avatar vs attachment), [key] (avatar's node id or attachment content hash), and [mime].
+ * it: [kind] (avatar vs attachment), [key] (the blob's content hash, an avatar's too), and [mime].
+ *
+ * [size] is the byte count of the stream that follows, so the receiver can show how far it has got (#115). A
+ * label, never a bound: the receiver still counts the bytes and holds its own ceiling, and shows a sender that
+ * sends more than it declared by bytes alone. Null from a build that predates the field, which an older
+ * receiver skips under `ignoreUnknownKeys`. This config encodes defaults, so a null would go out as
+ * `"size":null` — the sender always fills it.
+ *
+ * [offset] is the blob's byte the stream starts at, when it is the rest of a transfer a link drop cut off (#116,
+ * ADR 2026-10.wtyc): the receiver asked with that many bytes in hand, and splices the stream onto them. [size]
+ * keeps its meaning — the bytes that follow — so the whole blob is `offset + size`. Sent only in answer to a
+ * `blobreq` that carried an offset, which only a build that reads this field sends; and never written as a null
+ * ([EncodeDefault.Mode.NEVER] overrides the config's `encodeDefaults`), so a whole-file header is byte-identical
+ * to the one before the field existed.
  */
 @Serializable
 internal data class FileHeaderWire(
     val kind: String,
     val key: String,
     val mime: String,
+    val size: Long? = null,
+    @EncodeDefault(EncodeDefault.Mode.NEVER) val offset: Long? = null,
+)
+
+/** The fields a receiver routes on, for a header whose [FileHeaderWire.size] will not decode. */
+@Serializable
+private data class FileHeaderCore(
+    val kind: String,
+    val key: String,
+    val mime: String,
+    val offset: Long? = null,
 )
 
 /**

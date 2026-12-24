@@ -1,6 +1,7 @@
 package org.lattice.data.forward
 
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -8,15 +9,16 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.lattice.data.RoomDbTest
 import org.lattice.data.blob.BlobEntity
+import org.lattice.data.message.NeededAttachment
 
 /**
  * Executes the **real** [ForwardDao] SQL against an in-memory Room DB (finding #5). Until now the custody
  * eviction/quota/TTL/anti-join queries were verified only against `ForwardRepositoryTest`'s hand-mirrored
  * `FakeForwardDao` — a `HashMap` that re-implements the ordering in Kotlin, so a divergence between the fake
  * and the SQLite would pass. These tests run the actual queries, and in particular exercise
- * [ForwardDao.attachmentHashesNeedingFetch] (the `blobs` anti-join the fake explicitly punts on) and the
- * `DELETE ... WHERE id IN (SELECT ... ORDER BY sentAt ASC, id ASC LIMIT :n)` evictions whose frame-global
- * `(sentAt, id)` ordering is what keeps every node's carried set convergent.
+ * [ForwardDao.attachmentsNeedingFetch] (the `blobs` anti-join the fake explicitly punts on) and the
+ * evictions — the buckets' newest-N by `(sentAt, id)`, whose frame-global keys keep every node's carried set convergent
+ * below the cap, and the global cap's candidates, the largest buckets' rows (ADR 2026-10.7mqm).
  */
 @OptIn(ExperimentalCoroutinesApi::class)
 class ForwardDaoTest : RoomDbTest() {
@@ -32,12 +34,34 @@ class ForwardDaoTest : RoomDbTest() {
         }
 
     @Test
+    fun `liveRowsByIds returns the live rows among the ids, newest first`() =
+        runTest {
+            dao.insert(fwd("a", sentAt = 1L))
+            dao.insert(fwd("b", sentAt = 5L))
+            dao.insert(fwd("expired", sentAt = 9L, expiresAt = 50L))
+            dao.insert(fwd("unasked", sentAt = 7L))
+            assertEquals(listOf("b", "a"), dao.liveRowsByIds(listOf("a", "b", "expired", "missing"), now = 100L).map { it.id })
+        }
+
+    @Test
     fun `deleteExpired removes only rows strictly past their frame-global expiry`() =
         runTest {
             dao.insert(fwd("gone", expiresAt = 999L))
             dao.insert(fwd("keep", expiresAt = 1_000L)) // expiresAt == now is NOT expired (query is `< :now`)
             assertEquals(1, dao.deleteExpired(now = 1_000L))
             assertEquals(listOf("keep"), dao.allIds())
+        }
+
+    @Test
+    fun `deleteLongerThan removes only rows whose signed bytes are longer than the cap`() =
+        runTest {
+            // #227: the sweep's reclaim of rows a build without the byte cap stored. Exactly the cap stays.
+            dao.insert(fwd("over").copy(signed = ByteArray(101)))
+            dao.insert(fwd("at").copy(signed = ByteArray(100)))
+            dao.insert(fwd("under"))
+            assertEquals(1, dao.deleteLongerThan(100))
+            assertEquals(listOf("at", "under"), dao.allIds().sorted())
+            assertEquals(0, dao.deleteLongerThan(100))
         }
 
     @Test
@@ -73,14 +97,50 @@ class ForwardDaoTest : RoomDbTest() {
         }
 
     @Test
-    fun `evictOldest trims globally by sentAt then id`() =
+    fun `largestBucketRows offers the rows of the sender holding the most`() =
         runTest {
-            dao.insert(fwd("x2", senderId = "A", sentAt = 2L))
-            dao.insert(fwd("x1", senderId = "B", sentAt = 1L)) // globally oldest, ignores sender bucket
-            dao.insert(fwd("x3", senderId = "A", sentAt = 3L))
+            assertEquals("an empty store offers nothing", emptyList<CapCandidate>(), dao.largestBucketRows(now = 0L))
+            // ADR 2026-10.7mqm: not the globally oldest frame (h1), which a flood used to win every time.
+            dao.insert(fwd("h1", senderId = "honest", sentAt = 1L))
+            dao.insert(fwd("s2", senderId = "sybil", sentAt = 3L))
+            dao.insert(fwd("s1", senderId = "sybil", sentAt = 2L))
+            dao.insert(fwd("s3", senderId = "sybil", sentAt = 4L))
 
-            dao.evictOldest(2, now = 0L) // x1 (sentAt 1) then x2 (sentAt 2)
-            assertEquals(listOf("x3"), dao.allIds())
+            assertEquals(
+                listOf(CapCandidate("s1", 2L), CapCandidate("s2", 3L), CapCandidate("s3", 4L)),
+                dao.largestBucketRows(now = 0L).sortedBy { it.id },
+            )
+        }
+
+    @Test
+    fun `largestBucketRows offers every bucket tied for most`() =
+        runTest {
+            dao.insert(fwd("b1", senderId = "B", sentAt = 5L))
+            dao.insert(fwd("b2", senderId = "B", sentAt = 9L))
+            dao.insert(fwd("a1", senderId = "A", sentAt = 6L))
+            dao.insert(fwd("a2", senderId = "A", sentAt = 7L))
+            dao.insert(fwd("c1", senderId = "C", sentAt = 1L)) // the oldest frame of all, in the smaller bucket
+
+            assertEquals(listOf("a1", "a2", "b1", "b2"), dao.largestBucketRows(now = 0L).map { it.id }.sorted())
+        }
+
+    @Test
+    fun `largestBucketRows counts and offers live rows only`() =
+        runTest {
+            // Expired residue would make A the largest bucket on an unswept node only (work item #8).
+            dao.insert(fwd("a_dead1", senderId = "A", sentAt = 1L, expiresAt = 100L))
+            dao.insert(fwd("a_dead2", senderId = "A", sentAt = 2L, expiresAt = 100L))
+            dao.insert(fwd("a_live", senderId = "A", sentAt = 3L, expiresAt = 9_000L))
+            dao.insert(fwd("b_old", senderId = "B", sentAt = 4L, expiresAt = 9_000L))
+            dao.insert(fwd("b_new", senderId = "B", sentAt = 5L, expiresAt = 9_000L))
+            // An expired row in the largest bucket, oldest of all: never offered, or the cap would spend an eviction on it.
+            dao.insert(fwd("b_dead", senderId = "B", sentAt = 0L, expiresAt = 100L))
+
+            assertEquals(
+                "B holds two live rows to A's one",
+                listOf("b_new", "b_old"),
+                dao.largestBucketRows(now = 1_000L).map { it.id }.sorted(),
+            )
         }
 
     @Test
@@ -97,16 +157,97 @@ class ForwardDaoTest : RoomDbTest() {
         }
 
     @Test
-    fun `attachmentHashesNeedingFetch excludes held blobs and nulls and dedupes (the anti-join)`() =
+    fun `attachmentsNeedingFetch excludes held blobs and nulls and dedupes (the anti-join)`() =
         runTest {
-            dao.insert(fwd("f1", attachmentHash = "H1"))
+            dao.insert(fwd("f1", attachmentHash = "H1", senderId = "relayed", sentAt = 9L))
             dao.insert(fwd("f2", attachmentHash = "H2")) // H2 is already held below → excluded
-            dao.insert(fwd("f3", attachmentHash = "H1")) // duplicate reference → H1 must appear once
+            dao.insert(fwd("f3", attachmentHash = "H1", sentAt = 1L)) // duplicate → H1 once, under the earliest sender
             dao.insert(fwd("f4", attachmentHash = null)) // null → excluded
             db.blobDao().insert(BlobEntity(hash = "H2", mime = "image/jpeg", bytes = ByteArray(0)))
 
-            assertEquals(listOf("H1"), dao.attachmentHashesNeedingFetch())
+            assertEquals(listOf(NeededAttachment("H1", "peer")), dao.attachmentsNeedingFetch(now = 0L))
             assertEquals(2, dao.countByAttachmentHash("H1"))
+        }
+
+    @Test
+    fun `the carrier's attachment reads see live frames only, by liveIds' expiry predicate`() =
+        runTest {
+            // #195: a frame past its TTL is carried by nobody, and the 60 s tick re-armed a full-budget want from it until
+            // the prune swept the row.
+            dao.insert(fwd("dead", attachmentHash = "H1", expiresAt = 100L))
+            dao.insert(fwd("edge", attachmentHash = "H2", expiresAt = 1_000L)) // expiresAt == now → still live (>=)
+            // receivedAt apart from sentAt, so the projection is pinned to the frame's own clock.
+            dao.insert(fwd("live", attachmentHash = "H3", expiresAt = 9_000L, sentAt = 5L).copy(receivedAt = 7L))
+            // A dead frame naming H3 too, earlier and by someone else: the author a re-arm asks is the live frame's.
+            dao.insert(fwd("dead-earlier", senderId = "gone", attachmentHash = "H3", expiresAt = 100L, sentAt = 1L))
+
+            assertEquals(setOf("H2", "H3"), dao.attachmentsNeedingFetch(now = 1_000L).mapTo(HashSet()) { it.hash })
+            assertEquals("peer", dao.attachmentsNeedingFetch(now = 1_000L).single { it.hash == "H3" }.senderId)
+            assertEquals(setOf("H2", "H3"), dao.carriedAttachments(now = 1_000L).mapTo(HashSet()) { it.hash })
+            assertEquals("each with its frame's sentAt", 5L, dao.carriedAttachments(now = 1_000L).single { it.hash == "H3" }.sentAt)
+        }
+
+    @Test
+    fun `carriedAttachments lists each frame naming a missing blob with its recipient, carry time, author and group`() =
+        runTest {
+            dao.insert(fwd("dm", attachmentHash = "H1", recipientId = "bob").copy(receivedAt = 7L))
+            dao.insert(fwd("room", attachmentHash = "H1", recipientId = null).copy(receivedAt = 9L))
+            dao.insert(fwd("group", attachmentHash = "H1", recipientId = null, groupId = "g-1").copy(receivedAt = 11L))
+            dao.insert(fwd("held", attachmentHash = "H2", recipientId = "bob")) // H2 is held below → excluded
+            dao.insert(fwd("text", attachmentHash = null, recipientId = "bob")) // no attachment → excluded
+            db.blobDao().insert(BlobEntity(hash = "H2", mime = "image/jpeg", bytes = ByteArray(0)))
+
+            assertEquals(
+                setOf(
+                    listOf("H1", "bob", 7L, "peer", null),
+                    listOf("H1", null, 9L, "peer", null),
+                    listOf("H1", null, 11L, "peer", "g-1"),
+                ),
+                dao
+                    .carriedAttachments(
+                        now = 0L,
+                    ).mapTo(HashSet()) { listOf(it.hash, it.recipientId, it.receivedAt, it.senderId, it.groupId) },
+            )
+            // Only a frame with no cleartext recipient brings its bytes: a group's for its roster (ADR 2026-10.js2p), a
+            // room post's for its declared size (ADR 2026-10.hmfe). A DM's are never loaded.
+            assertEquals(
+                mapOf("dm" to true, "room" to false, "group" to false),
+                dao.carriedAttachments(now = 0L).associate { row ->
+                    val kind =
+                        when {
+                            row.groupId != null -> "group"
+                            row.recipientId != null -> "dm"
+                            else -> "room"
+                        }
+                    kind to (row.signed == null)
+                },
+            )
+        }
+
+    @Test
+    fun `a room post a message row already names brings no bytes, while a group frame always does`() =
+        runTest {
+            // The tick reads a room post's declared size only for a hash no row covers (ADR 2026-10.hmfe): a delivered,
+            // untapped room video must not reload its poster-sized frame on every re-arm. A group's roster is read anyway.
+            dao.insert(fwd("room", attachmentHash = "H3", recipientId = null))
+            dao.insert(fwd("group", attachmentHash = "H3", recipientId = null, groupId = "g-1"))
+            db.messageDao().upsert(
+                org.lattice.data.message
+                    .MessageEntity(id = "m", senderId = "peer", body = "", sentAt = 1L, attachmentHash = "H3"),
+            )
+
+            assertEquals(
+                mapOf("room" to true, "group" to false),
+                dao.carriedAttachments(now = 0L).associate { (if (it.groupId != null) "group" else "room") to (it.signed == null) },
+            )
+            // And each says a row named it, so the re-arm can tell a post it brought no size for (#141's finding 6).
+            assertTrue(dao.carriedAttachments(now = 0L).all { it.rowCovered })
+            db.messageDao().deleteById("m")
+            assertEquals(
+                "no row: the room post's bytes come back, and nothing is row-covered",
+                listOf(false to false, false to false),
+                dao.carriedAttachments(now = 0L).map { (it.signed == null) to it.rowCovered },
+            )
         }
 
     @Test
@@ -133,7 +274,7 @@ class ForwardDaoTest : RoomDbTest() {
             assertEquals("residue must not count against the quota", 2, dao.countBySender("A", now = 1_000L))
             assertEquals(2, dao.count(now = 1_000L))
 
-            dao.evictOldest(1, now = 1_000L) // oldest LIVE row globally is live_old — never dead_new
+            dao.evictOldestBySender("A", 1, now = 1_000L) // A's oldest LIVE row is live_old — never dead_new
             assertFalse(dao.exists("live_old"))
             assertTrue("an expired row is left for the sweep, not the eviction", dao.exists("dead_new"))
             assertTrue(dao.exists("live_new"))
@@ -165,6 +306,45 @@ class ForwardDaoTest : RoomDbTest() {
             dao.delete("dm")
             assertFalse(dao.exists("dm"))
             assertTrue(dao.exists("bc"))
+        }
+
+    /**
+     * The Your mesh screen's "carrying now": relayed chat frames from other people that are not addressed to
+     * us — so our own sends (origin 1), a DM *to* us (custodied too, ADR 018), a non-chat type and an expired
+     * row are all out, while a DM to someone else, a group frame and a broadcast post are all in. Room
+     * re-emits the count on a later insert.
+     */
+    @Test
+    fun `observeCarriedForOthers counts only live relayed chat frames from others not addressed to me`() =
+        runTest {
+            dao.insert(fwd("dm_other", senderId = "alice", recipientId = "carol"))
+            dao.insert(fwd("group", senderId = "alice", recipientId = null, groupId = "g1"))
+            dao.insert(fwd("room", senderId = "alice", recipientId = null))
+            dao.insert(fwd("mine", senderId = "me", recipientId = "carol").copy(origin = 1))
+            dao.insert(fwd("to_me", senderId = "alice", recipientId = "me"))
+            dao.insert(fwd("receipt", senderId = "alice", recipientId = "carol").copy(type = "receipt"))
+            dao.insert(fwd("expired", senderId = "alice", recipientId = "carol", expiresAt = 50L))
+            // A frame we authored but that somehow sits as origin 0 (a wipe-and-re-serve) is still not "for others".
+            dao.insert(fwd("mine_relayed", senderId = "me", recipientId = "carol"))
+            assertEquals(3, dao.observeCarriedForOthers(me = "me", now = 100L).first())
+
+            dao.insert(fwd("dm_other_2", senderId = "bob", recipientId = "carol"))
+            assertEquals(4, dao.observeCarriedForOthers(me = "me", now = 100L).first())
+        }
+
+    @Test
+    fun `liveGroupChatRows is the group chat from others, live, newest arrival first (work item #63)`() =
+        runTest {
+            dao.insert(fwd("g_old", senderId = "alice", recipientId = null, groupId = "g1", sentAt = 1L))
+            dao.insert(fwd("g_new", senderId = "bob", recipientId = null, groupId = "g2", sentAt = 5L))
+            dao.insert(fwd("g_mine", senderId = "me", recipientId = null, groupId = "g1", sentAt = 6L)) // own send
+            dao.insert(fwd("g_gone", senderId = "alice", recipientId = null, groupId = "g1", sentAt = 7L, expiresAt = 50L))
+            dao.insert(fwd("g_update", senderId = "alice", recipientId = null, groupId = "g1", sentAt = 8L).copy(type = "groupupdate"))
+            dao.insert(fwd("dm", senderId = "alice", recipientId = "me", sentAt = 9L))
+            dao.insert(fwd("room", senderId = "alice", recipientId = null, sentAt = 10L))
+
+            assertEquals(listOf("g_new", "g_old"), dao.liveGroupChatRows(me = "me", now = 100L).map { it.id })
+            assertTrue(dao.liveGroupChatRows(me = "me", now = 10_001L).isEmpty())
         }
 
     /** Builds a [ForwardEntity] with convergence-relevant fields caller-set and the rest defaulted. */
