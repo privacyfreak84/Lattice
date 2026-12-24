@@ -21,6 +21,10 @@ point 5, says no exit may be added without its own threat model, and a merge is 
 transport, the requests screen and the phone-number field. Nothing is deleted, so `-P<name>=true` lights one and the
 next merge has the same code to merge into. `scripts/upstream/test-flags.txt` is the set Knit's own tests expect.
 
+**What a stock build can still contact.** `getknit.app`, for the speech and translation models, when the user taps to
+download one. Link previews and the relay directory go with `INTERNET_PLANE`. Read from the source on 2026-12-24; a merge
+that adds a host to `app/src/main` has to be read for this again.
+
 **What stays on.** Calls, photos and files between phones in range; Wi-Fi Direct for files. LoRa boards stay available
 because they do nothing until the user pairs one; they are a long-range transmitter and not an Internet exit, and need a
 line in the threat model before they are recommended to anyone.
