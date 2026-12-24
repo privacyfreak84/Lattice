@@ -86,6 +86,14 @@ jobs:
       - name: Android Lint
         if: success() || failure()
         run: ./gradlew lint -Dorg.gradle.jvmargs="-Xmx6g -Dfile.encoding=UTF-8" --stacktrace --console=plain
+      # The log names only the first finding.
+      - name: Upload Android Lint report
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: android-lint-report
+          path: app/build/reports/lint-results-debug.*
+          if-no-files-found: ignore
 
   scripts:
     name: Docs, decisions & scripts

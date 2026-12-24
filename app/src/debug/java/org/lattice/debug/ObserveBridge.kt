@@ -1,5 +1,6 @@
 package org.lattice.debug
 
+import android.annotation.SuppressLint
 import android.content.Context
 import android.content.Intent
 import org.json.JSONArray
@@ -25,6 +26,8 @@ import org.lattice.privacy.SizeCensus
  */
 internal object ObserveBridge : KoinComponent {
     private var log: SightingLog? = null
+
+    @SuppressLint("StaticFieldLeak") // holds the application context only, for as long as the process lives
     private var tap: ObserverTap? = null
 
     suspend fun handle(
