@@ -2,14 +2,21 @@
 
 # Lattice
 
-**A transport-agnostic secure comms platform for Android — carrier SMS/calling *and* an offline
-mesh (Wi-Fi Aware + BLE), one end-to-end encrypted protocol regardless of which one carries the
-message. No accounts, no central server, no Google Play services.**
+**An end-to-end encrypted messenger for Android that needs no internet: phones in range talk over
+Bluetooth and Wi-Fi Aware, and messages hop from phone to phone. No accounts, no central server, no
+Google Play services. The work in progress is making the phone itself hard to track
+([`docs/ANTI_TRACKING_ROADMAP.md`](docs/ANTI_TRACKING_ROADMAP.md)).**
+
+Everything that would leave the local mesh is off in a stock build: Knit's internet relays and live
+calls, and Lattice's own SMS transport, which is parked. Each can be built in with a Gradle flag.
 
 > Fork of [Knit](https://github.com/getknit/knit) (mesh transport, crypto, UI foundation) merged
 > with [DresSecureComms](https://github.com/DresOperatingSystems/DresSecureComms) (carrier
 > SMS/calling, Metadata Wipe, Geo Spoofer, App Lock, Threat Scan). See [`NOTICE.md`](NOTICE.md)
 > for full attribution. Licensed GPL-3.0-or-later as a combined work — see [`COPYING`](COPYING).
+
+What follows is Knit's own README. Where it promises internet relays or live calls, it means Knit.
+
 **Message the people around you when there is no network at all — an end-to-end-encrypted mesh messenger for Android.**
 
 Phones talk straight to each other over Wi-Fi Aware and Bluetooth LE, relaying for one another hop by hop, so a message reaches further than any one radio does. No internet, no accounts, no Google Play services.
