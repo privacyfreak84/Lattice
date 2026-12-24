@@ -67,6 +67,7 @@ import org.lattice.fieldlog.batteryEdges
 import org.lattice.fieldlog.netEdges
 import org.lattice.fieldlog.readBattery
 import org.lattice.identity.Identity
+import org.lattice.location.AndroidScanLocationGate
 import org.lattice.mesh.AcceptanceSnapshot
 import org.lattice.mesh.BlobExchange
 import org.lattice.mesh.CarryLedger
@@ -340,6 +341,9 @@ val meshModule =
                                     blindAdvert = BuildConfig.BLIND_ADVERT,
                                     blindSwitch = get<SettingsStore>().debugBleBlindAdvert,
                                     tagMarks = get<PresenceKeyRepository>().markStore(get()),
+                                    // Android 10/11's location gate on scans (GitHub #72): read on API 29-30 only, by the
+                                    // transport; the switch and the app-op, never a position.
+                                    scanLocation = AndroidScanLocationGate(ctx),
                                 )
                             bluetooth = bt
                             add(bt)

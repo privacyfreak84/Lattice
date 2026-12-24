@@ -14,6 +14,7 @@ import org.lattice.ui.components.ConnectionStatusRowBothPlanesPreview
 import org.lattice.ui.components.ConnectionStatusRowConnectedPreview
 import org.lattice.ui.components.ConnectionStatusRowDegradedPreview
 import org.lattice.ui.components.ConnectionStatusRowDisconnectedPreview
+import org.lattice.ui.components.ConnectionStatusRowLocationOffPreview
 import org.lattice.ui.components.ConnectionStatusRowLoraDownPreview
 import org.lattice.ui.components.ConnectionStatusRowLoraLivePreview
 import org.lattice.ui.components.ConnectionStatusRowRadioOffPreview
@@ -92,6 +93,11 @@ fun ConnectionStatusRowSingle() = ConnectionStatusRowSinglePreview()
 @ComponentShots
 @Composable
 fun ConnectionStatusRowDisconnected() = ConnectionStatusRowDisconnectedPreview()
+
+@PreviewTest
+@ComponentShots
+@Composable
+fun ConnectionStatusRowLocationOff() = ConnectionStatusRowLocationOffPreview()
 
 @PreviewTest
 @ComponentShots

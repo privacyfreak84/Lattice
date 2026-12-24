@@ -19,6 +19,7 @@ import org.lattice.ui.diagnostics.KnownRowSelectablePreview
 import org.lattice.ui.diagnostics.KnownRowsSelectingPreview
 import org.lattice.ui.diagnostics.MeshControlsSectionDegradedPreview
 import org.lattice.ui.diagnostics.MeshControlsSectionHealthyPreview
+import org.lattice.ui.diagnostics.MeshControlsSectionLocationOffPreview
 import org.lattice.ui.diagnostics.MeshControlsSectionUnavailableBleOnlyPreview
 import org.lattice.ui.diagnostics.MeshControlsSectionUnavailablePreview
 import org.lattice.ui.diagnostics.MetricsSectionEmptyPreview
@@ -60,6 +61,11 @@ fun MeshControlsSectionHealthy() = MeshControlsSectionHealthyPreview()
 @ComponentShots
 @Composable
 fun MeshControlsSectionDegraded() = MeshControlsSectionDegradedPreview()
+
+@PreviewTest
+@ComponentShots
+@Composable
+fun MeshControlsSectionLocationOff() = MeshControlsSectionLocationOffPreview()
 
 @PreviewTest
 @ComponentShots
