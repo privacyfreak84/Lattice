@@ -144,7 +144,7 @@ internal class ObserverTap(
         resubscribe()
     }
 
-    @SuppressLint("InlinedApi") // the class wants API 31; its service name is a string constant, compiled in here
+    @SuppressLint("InlinedApi", "NewApi") // the class wants API 31; its service name is a string constant, compiled in here
     private fun resubscribe() {
         subscribe?.close()
         subscribe = null
