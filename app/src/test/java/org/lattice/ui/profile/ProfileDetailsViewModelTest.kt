@@ -508,6 +508,7 @@ class ProfileDetailsViewModelTest {
             vm.consumePhoneNumberResult()
             assertNull(vm.phoneNumberResult.value)
         }
+
     fun blockUnpinsWhatThePeerSentSoTheirPinsStopTakingAPlace() =
         runTest {
             val pins = mockk<PinRepository>(relaxed = true)

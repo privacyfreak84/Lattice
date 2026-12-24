@@ -143,6 +143,6 @@ data class PeerEntity(
             "prekeyId=$prekeyId, prekeyPub=$prekeyPub, prekeySig=$prekeySig, prekeyProfileAt=$prekeyProfileAt, " +
             "openToChat=$openToChat, loraNode=$loraNode, loraKey=$loraKey, lastSeenAt=$lastSeenAt, " +
             "advertisedAvatar=$advertisedAvatar, advertisedKnown=$advertisedKnown, " +
-            "meshcoreKey=${if (meshcoreKey != null) "set" else "unset"}, pqv=$pqv, phoneNumber=${if (phoneNumber != null) "set" else "unset"}, " +
-            "profileSentAt=$profileSentAt)"
+            "meshcoreKey=${if (meshcoreKey != null) "set" else "unset"}, pqv=$pqv, " +
+            "phoneNumber=${if (phoneNumber != null) "set" else "unset"}, profileSentAt=$profileSentAt)"
 }

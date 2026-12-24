@@ -48,10 +48,10 @@ import org.lattice.mesh.MeshController
 import org.lattice.mesh.crypto.ContactCard
 import org.lattice.mesh.crypto.SafetyNumber
 import org.lattice.mesh.crypto.VerifyPayload
-import org.lattice.mesh.sms.PhoneNumberNormalizer
 import org.lattice.mesh.indirectPeers
 import org.lattice.mesh.meshNodeLabel
 import org.lattice.mesh.protocol.Protocol
+import org.lattice.mesh.sms.PhoneNumberNormalizer
 import org.lattice.mesh.spool.SpoolStatus
 import org.lattice.mesh.spool.spoolPresentPeers
 import org.lattice.notifications.ChatMuteHandle

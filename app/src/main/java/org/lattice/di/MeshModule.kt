@@ -127,10 +127,10 @@ import org.lattice.mesh.power.BatterySaverState
 import org.lattice.mesh.power.LowPowerSource
 import org.lattice.mesh.power.PowerMonitor
 import org.lattice.mesh.power.PowerStateSource
-import org.lattice.mesh.sms.SmsBootstrap
-import org.lattice.mesh.sms.SmsTransport
 import org.lattice.mesh.power.awareSwitchedOff
 import org.lattice.mesh.power.awareWontRun
+import org.lattice.mesh.sms.SmsBootstrap
+import org.lattice.mesh.sms.SmsTransport
 import org.lattice.mesh.spool.AccountIssuer
 import org.lattice.mesh.spool.FreeIssuers
 import org.lattice.mesh.spool.OkHttpSpoolDialer

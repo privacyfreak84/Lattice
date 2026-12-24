@@ -15,6 +15,7 @@ and `main` is what Lattice changed.
 | --- | --- | --- |
 | first | `b99d5043`, 2.2.2 (what Lattice was imported from) | recorded with `-s ours`, 2026-12-24 |
 | second | `4f48e9b6`, 2.15.0 | 2026-12-24 |
+| third | `8cf5852d`, 2.15.1-alpha.0 (the Android 10 and 11 scan fix) | 2026-12-24 |
 
 Never edit `vendor/knit` by hand and never rebase it: the next merge is only as quiet as its commits are faithful.
 

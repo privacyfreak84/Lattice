@@ -80,12 +80,12 @@ import org.lattice.ui.profile.ProfileDetailsViewModel
 import org.lattice.ui.profile.ProfileViewModel
 import org.lattice.ui.relay.InternetRelayViewModel
 import org.lattice.ui.requests.MessageRequestsViewModel
-import org.lattice.ui.smsrequests.SmsRequestsViewModel
 import org.lattice.ui.search.SearchViewModel
 import org.lattice.ui.settings.AppearanceViewModel
 import org.lattice.ui.settings.ChatSettingsViewModel
 import org.lattice.ui.settings.SettingsViewModel
 import org.lattice.ui.share.OutsideUris
+import org.lattice.ui.smsrequests.SmsRequestsViewModel
 import org.lattice.ui.update.PeerUpdateViewModel
 import org.lattice.ui.yourmesh.YourMeshViewModel
 import org.lattice.update.AndroidAppBuild

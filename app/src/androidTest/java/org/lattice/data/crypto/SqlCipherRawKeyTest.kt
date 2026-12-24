@@ -14,8 +14,8 @@ import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
-import org.lattice.data.LatticeMigrations
 import org.lattice.data.LatticeDatabase
+import org.lattice.data.LatticeMigrations
 import org.lattice.data.crypto.SqlCipherKey.Form
 import org.lattice.data.peer.PeerEntity
 import java.io.File

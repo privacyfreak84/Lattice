@@ -69,7 +69,7 @@ class LatticeDatabaseMigrationTest {
             helper.runMigrationsAndValidate(LatticeDatabase.SCHEMA_VERSION, LatticeMigrations.ALL.toList()).close()
             dbFile.delete()
             helper.createDatabase(12).use { c ->
-                c.execSQL("INSERT INTO peers (nodeId, name, status, verified, updatedAt) VALUES ('n1','Ann','around',1,7)")
+                c.execSQL("INSERT INTO peers (nodeId, name, status, verified, updatedAt, openToChat) VALUES ('n1','Ann','around',1,7,0)")
             }
             helper.runMigrationsAndValidate(LatticeDatabase.SCHEMA_VERSION, LatticeMigrations.ALL.toList()).use { c ->
                 c.prepare("SELECT name, phoneNumber FROM peers WHERE nodeId = 'n1'").use { s ->

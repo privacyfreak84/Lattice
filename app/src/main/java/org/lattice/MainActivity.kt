@@ -25,12 +25,12 @@ import org.lattice.di.demoSceneRequested
 import org.lattice.notifications.ConversationShortcutSync
 import org.lattice.ui.KnitApp
 import org.lattice.ui.RouteInbox
-import org.lattice.ui.applock.AppLockGate
 import org.lattice.ui.StorageGate
 import org.lattice.ui.StorageUnavailableScreen
 import org.lattice.ui.WindowWedgePolicy
 import org.lattice.ui.addcontact.ContactCardInbox
 import org.lattice.ui.addcontact.contactLinkFrom
+import org.lattice.ui.applock.AppLockGate
 import org.lattice.ui.followSecureScreens
 import org.lattice.ui.relay.RelayInviteInbox
 import org.lattice.ui.relay.relayInviteFrom
