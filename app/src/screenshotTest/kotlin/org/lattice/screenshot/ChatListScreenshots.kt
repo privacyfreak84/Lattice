@@ -27,6 +27,7 @@ import org.lattice.ui.chatlist.MeshOffBannerPausedPreview
 import org.lattice.ui.chatlist.MeshOffBannerStoppedPreview
 import org.lattice.ui.chatlist.RadioWarningBannerAllOffPreview
 import org.lattice.ui.chatlist.RadioWarningBannerBluetoothPreview
+import org.lattice.ui.chatlist.RadioWarningBannerLocationPreview
 import org.lattice.ui.chatlist.RadioWarningBannerWifiPreview
 
 // Screenshot tests over the previews in `ui.chatlist`.
@@ -160,6 +161,11 @@ fun RadioWarningBannerBluetooth() = RadioWarningBannerBluetoothPreview()
 @ComponentShots
 @Composable
 fun RadioWarningBannerWifi() = RadioWarningBannerWifiPreview()
+
+@PreviewTest
+@ComponentShots
+@Composable
+fun RadioWarningBannerLocation() = RadioWarningBannerLocationPreview()
 
 @PreviewTest
 @ComponentShots
