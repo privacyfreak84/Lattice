@@ -45,6 +45,7 @@ Never edit `vendor/knit` by hand and never rebase it: the next merge is only as 
    | File | Take |
    | --- | --- |
    | `.github/workflows/ci.yml` | Lattice's |
+   | `.agents/memory/roadmap.md` | Knit's, and keep Lattice's "Active programs" and "Parked" sections at its top |
    | `.agents/memory/decisions.md` | either, then `python3 scripts/adr.py index` |
    | `app/gradle.lockfile` | Knit's, then `:app:dependencies --write-locks` |
    | `app_name` | Lattice's, in every language |

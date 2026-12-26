@@ -4,6 +4,25 @@ What's deliberately deferred, and what has since shipped. Update this as scope l
 notes below moved from "deferred" to "implemented" — that evolution is why this is memory, not a static
 doc). **Don't start a deferred item without explicit direction.**
 
+## Active programs (Lattice)
+
+Explicit direction to start is given by these two; items inside them are not "deferred". Everything below this section and
+the next is Knit's own list, and comes with each merge.
+
+- **Anti-tracking (VEIL)**, ADR 2026-12.nn9x: resist physical tracking and metadata analysis. The plan, threat model, audit and
+  open decisions are in **`docs/ANTI_TRACKING_ROADMAP.md`**. Read it before touching discovery adverts, the link
+  handshake, the wire envelopes, relay timing or custody keying. Status: Phase 0's instruments are built and its
+  measurements need phones; next is F16, author ids broadcast beside the links.
+- **Core messaging, this round** (2026-12-26): the message box, long text, attachments, and acting on messages. The plan is
+  **`docs/CORE_MESSAGING_ROADMAP.md`**. Read it before touching the composer, `TextLimits.MESSAGE` or how attachments are
+  picked and sent. Status: planned.
+
+## Parked (Lattice)
+
+- **SMS bootstrapping** (batch 5), parked 2026-12-14 and off in every build (ADR 2026-12.pg4d). Open: the requests screen was
+  seen empty on a real phone, cause unconfirmed. Re-entry conditions: `docs/ANTI_TRACKING_ROADMAP.md` section 1.2. Design
+  notes: `context/sms-transport.md`.
+
 ## Already shipped (was deferred)
 
 - **Photo editor BUILT** (2026-12-12, ADR 2026-12.aubq, GitHub #25; behind `BuildConfig.IMAGE_EDITOR`, on in debug and

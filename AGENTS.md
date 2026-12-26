@@ -52,6 +52,8 @@ Mesh core (an owned subsystem's implementation is DELEGATED to its owner per `.a
 - **When changing discovery adverts (BLE advert / Wi-Fi Aware publish), the link handshake, the wire envelopes, relay
   timing or custody keying:** READ `docs/ANTI_TRACKING_ROADMAP.md` first (Lattice's active privacy program, ADR
   2026-12.nn9x). Don't land a wire-affecting change outside it.
+- **When touching the composer, message length (`TextLimits.MESSAGE`), how attachments are picked and sent, or the message
+  menu:** READ `docs/CORE_MESSAGING_ROADMAP.md` (Lattice's other active program), then `.agents/context/messages.md`.
 - **When merging upstream Knit, or renaming anything Knit also has:** READ `docs/UPSTREAM.md`.
 - **When touching `vectors/` or a golden/keyed/iOS vector test, or moving a wire byte:** READ `vectors/README.md`.
 - **Bluetooth** (`mesh/bluetooth/` outside `meshtastic/` and `wear/`): READ `.agents/context/bluetooth.md`.
