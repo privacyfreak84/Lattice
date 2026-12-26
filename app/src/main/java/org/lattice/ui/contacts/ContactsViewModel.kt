@@ -16,12 +16,10 @@ import org.lattice.data.MessageRepository
 import org.lattice.data.PeerRepository
 import org.lattice.data.group.GroupEntity
 import org.lattice.data.group.GroupMembersStore
-import org.lattice.data.message.ConversationKind
 import org.lattice.data.message.Conversations
-import org.lattice.data.message.MessageEntity
+import org.lattice.data.message.StatusNotices
 import org.lattice.data.settings.SettingsStore
 import org.lattice.identity.Identity
-import org.lattice.identity.displayNameFor
 import org.lattice.mesh.MeshController
 
 /** A person the local user can start a 1:1 chat with, resolved to a display name + avatar. */
@@ -30,6 +28,18 @@ data class Contact(
     val displayName: String,
     val avatarHash: String?,
     val online: Boolean,
+    // The ` (Alias)` suffix already inside [displayName] when another known peer shares the name (ADR 058).
+    val discriminator: String? = null,
+)
+
+/** What the "new message" picker draws: the resolved contacts, or the fact that they aren't resolved yet. */
+data class ContactsUiState(
+    val contacts: List<Contact> = emptyList(),
+    // True until the underlying Room + DataStore + mesh flows have all first-emitted AND our own node id
+    // has resolved. Without it the picker draws its "no contacts yet" empty state for those first frames —
+    // right as the screen is fading in from the chat list, so the flash lands inside the nav transition and
+    // reads as a stutter. Defaults false so every real combine emission — and the previews — render content.
+    val isLoading: Boolean = false,
 )
 
 /**
@@ -40,8 +50,8 @@ data class Contact(
  *  - **accepted DM peers** — a DM thread whose peer passes the shared [Conversations.isAccepted] rule
  *    (accepted out of the request queue / verified / already replied to), so an unanswered stranger DM
  *    stays a message request and out of this picker;
- *  - **group co-members** — everyone in any active (non-left) group you're in, even one with no messages
- *    yet; and
+ *  - **group co-members** — everyone in any active (non-left) group the same predicate accepts, even one
+ *    with no messages yet, so a stranger's unanswered group invitation lends none of its members (#82); and
  *  - **verified peers** — anyone whose key you've verified out of band (covers a QR-verified contact you
  *    have never chatted with, who may not have a cached profile yet).
  *
@@ -49,11 +59,11 @@ data class Contact(
  */
 class ContactsViewModel(
     peers: PeerRepository,
-    meshManager: MeshController,
+    private val meshManager: MeshController,
     private val identity: Identity,
     settings: SettingsStore,
     private val groups: GroupRepository,
-    messages: MessageRepository,
+    private val messages: MessageRepository,
 ) : ViewModel() {
     private val myNodeId = MutableStateFlow<String?>(null)
 
@@ -85,17 +95,29 @@ class ContactsViewModel(
                 _created.tryEmit(groupId) // already have this exact group — just open it
                 return@launch
             }
+            val createdAt = System.currentTimeMillis()
             groups.upsert(
                 GroupEntity(
                     groupId = groupId,
                     name = "", // unnamed: titled locally per device until renamed
                     members = GroupMembersStore.encode(members),
                     createdBy = me,
-                    createdAt = System.currentTimeMillis(),
+                    createdAt = createdAt,
                     nameUpdatedAt = 0L,
                     left = false,
                 ),
             )
+            // The same "created this group" line every other member gets on first sight of the group
+            // (InboundPipeline.reconcileGroup), written here because the creator never receives a frame
+            // about their own group and would otherwise be the one person who couldn't see it. Both
+            // writers mint the same deterministic row id, so a member who creates a group that later
+            // reaches them by frame still ends up with one line.
+            messages.save(StatusNotices.groupCreated(groupId, me, createdAt))
+            // Ask the Internet plane to mint this group's spool root now (spec §3.2: we are the creator,
+            // so we are the preferred minter and mint immediately). Without it the mint waits for the next
+            // heal — a heartbeat, a motion trigger or a foreground resume — and the thread reads
+            // "Not covered by relays yet" for minutes. After the row exists, since the pass reads it.
+            meshManager.mintGroupRoots()
             _created.tryEmit(groupId)
         }
     }
@@ -105,64 +127,38 @@ class ContactsViewModel(
         const val MAX_OTHER_MEMBERS = 7
     }
 
-    // Messages + groups + the accepted set are pre-combined so the outer combine stays within the
-    // 5-flow typed overload (it then adds peers + neighbors + blocked + myNodeId).
-    private data class Bundle(
-        val messages: List<MessageEntity>,
-        val groups: List<GroupEntity>,
-        val accepted: Set<String>,
-    )
+    // Our own id keys the authored query; the state below stays loading until it resolves, so the gap
+    // never renders as "no contacts".
+    private val signals = observeContactSignals(messages, groups, settings, myNodeId)
 
-    private val bundle =
+    /** Accepted DM peers ∪ accepted-group co-members ∪ verified peers, minus self and blocked; connected first, then name. */
+    val state: StateFlow<ContactsUiState> =
         combine(
-            messages.observeMessages(),
-            groups.observeGroups(),
-            settings.acceptedConversations,
-        ) { msgs, groupList, accepted -> Bundle(msgs, groupList, accepted) }
-
-    /** Accepted DM peers ∪ active-group co-members ∪ verified peers, minus self and blocked; connected first, then name. */
-    val contacts: StateFlow<List<Contact>> =
-        combine(
-            bundle,
-            peers.observePeers(),
+            signals,
+            peers.observeDirectory(),
             meshManager.neighbors,
             settings.blockedNodeIds,
             myNodeId,
-        ) { b, peerList, neighbors, blocked, me ->
+        ) { b, directory, neighbors, blocked, me ->
             // Until our own id resolves we can't compute "self-authored" (nor filter ourselves out), so
-            // surface nothing rather than mis-including a thread during the ~1s cold-start gap.
-            if (me == null) return@combine emptyList<Contact>()
+            // surface nothing rather than mis-including a thread during the ~1s cold-start gap. Still
+            // *loading*, not empty — an empty list here would flash the "no contacts yet" state.
+            if (me == null) return@combine ContactsUiState(isLoading = true)
             val online = neighbors.map { it.nodeId }.toSet()
-            val byNode = peerList.associateBy { it.nodeId }
-            val verifiedIds = peerList.filter { it.verified }.map { it.nodeId }.toSet()
-            val authored =
-                b.messages
-                    .filter { it.senderId == me }
-                    .map { it.conversationId }
-                    .toSet()
-            // A DM thread's conversationId IS the peer's node id; keep only those the shared accept
-            // predicate treats as a real conversation (matching the chat list / requests split).
-            val acceptedDmPeers =
-                b.messages
-                    .asSequence()
-                    .map { it.conversationId }
-                    .filter { Conversations.kindFor(it) == ConversationKind.DM }
-                    .filter { Conversations.isAccepted(it, b.accepted, verifiedIds, authored) }
-                    .toSet()
-            val groupMembers =
-                b.groups
-                    .filterNot { it.left }
-                    .flatMap { GroupMembersStore.decode(it.members) }
-                    .toSet()
-            val contactIds = (acceptedDmPeers + groupMembers + verifiedIds) - blocked - me
-            contactIds
-                .map { id ->
-                    Contact(
-                        nodeId = id,
-                        displayName = displayNameFor(byNode[id]?.name, id),
-                        avatarHash = byNode[id]?.avatarHash,
-                        online = id in online,
-                    )
-                }.sortedWith(compareByDescending<Contact> { it.online }.thenBy { it.displayName.lowercase() })
-        }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+            val contactIds = contactIds(b.conversations, b.authored, b.groups, b.groupSenders, b.accepted, directory.verified, blocked, me)
+            ContactsUiState(
+                contacts =
+                    contactIds
+                        .map { id ->
+                            val label = directory.label(id)
+                            Contact(
+                                nodeId = id,
+                                displayName = label.text,
+                                avatarHash = directory.faceHash(id),
+                                online = id in online,
+                                discriminator = label.discriminator,
+                            )
+                        }.sortedWith(compareByDescending<Contact> { it.online }.thenBy { it.displayName.lowercase() }),
+            )
+        }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), ContactsUiState(isLoading = true))
 }

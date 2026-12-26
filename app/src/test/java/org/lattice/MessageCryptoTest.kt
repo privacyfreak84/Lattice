@@ -2,6 +2,7 @@ package org.lattice
 
 import com.google.crypto.tink.KeyTemplates
 import com.google.crypto.tink.KeysetHandle
+import com.google.crypto.tink.RegistryConfiguration
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -30,8 +31,8 @@ class MessageCryptoTest {
 
     private fun party(nodeId: String): Party {
         TinkInit.ensure()
-        val hybrid = KeysetHandle.generateNew(KeyTemplates.get(HYBRID_TEMPLATE))
-        val sig = KeysetHandle.generateNew(KeyTemplates.get(SIG_TEMPLATE))
+        val hybrid = KeysetHandle.generateNew(KeyTemplates.get(HYBRID_TEMPLATE).toParameters(), RegistryConfiguration.get())
+        val sig = KeysetHandle.generateNew(KeyTemplates.get(SIG_TEMPLATE).toParameters(), RegistryConfiguration.get())
         return Party(MessageCrypto(hybrid, sig), PublicKeyBundle.fromPrivate(hybrid, sig), nodeId)
     }
 
@@ -245,6 +246,43 @@ class MessageCryptoTest {
                 .first()
                 .wk.size,
         )
+    }
+
+    // --- #172: a recipient whose key HPKE refuses ---
+
+    /** A forged bundle: [of]'s real signing key beside a low-order X25519 key (32 zero bytes) no wrap can use. */
+    private fun lowOrder(of: Party): PublicKeyBundle = checkNotNull(PublicKeyBundle.fromRaw(of.bundle.sigPublicKey(), ByteArray(32)))
+
+    /** Skipped like an unknown key: one such group member must not strand the post for everyone else. */
+    @Test
+    fun aRecipientWhoseKeyHpkeRefusesIsSkippedAndTheRestStillRead() {
+        val alice = party("alice000")
+        val bob = party("bob00000")
+        val mallory = party("mallory0")
+        val header = MessageCrypto.header("m9", alice.nodeId, 1L, "g-1")
+
+        val envelope =
+            checkNotNull(
+                alice.crypto.seal(
+                    content("hello group"),
+                    header,
+                    mapOf(
+                        bob.nodeId to bob.bundle,
+                        mallory.nodeId to lowOrder(mallory),
+                    ),
+                ),
+            )
+
+        assertEquals(listOf(bob.nodeId), envelope.keys.map { it.to })
+        assertEquals("hello group", bob.crypto.open(envelope, header, bob.nodeId)?.body)
+    }
+
+    @Test
+    fun noWrapLeftIsNullNotAThrow() {
+        val alice = party("alice000")
+        val mallory = party("mallory0")
+        val header = MessageCrypto.header("m10", alice.nodeId, 1L, mallory.nodeId)
+        assertNull(alice.crypto.seal(content("x"), header, mapOf(mallory.nodeId to lowOrder(mallory))))
     }
 
     private companion object {

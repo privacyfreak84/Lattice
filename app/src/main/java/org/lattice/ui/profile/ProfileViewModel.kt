@@ -5,6 +5,7 @@ import android.net.Uri
 import androidx.compose.ui.geometry.Offset
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -13,14 +14,22 @@ import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import org.lattice.TextLimits
+import org.lattice.badge.BadgeJournal
+import org.lattice.badge.Badges
+import org.lattice.badge.PinnedBadgeKey
+import org.lattice.clampToUtf16
 import org.lattice.data.AvatarStore
 import org.lattice.data.BlobRepository
 import org.lattice.data.settings.SettingsStore
 import org.lattice.identity.Alias
 import org.lattice.identity.Identity
+import org.lattice.mesh.spool.TicketKeyJournal
+import org.lattice.moderation.NameScreen
+import org.lattice.moderation.ShownNames
 import org.lattice.normalizeSingleLine
 import org.lattice.ui.util.computeAvatarCrop
 
@@ -29,6 +38,21 @@ class ProfileViewModel(
     identity: Identity,
     private val avatars: AvatarStore,
     private val blobs: BlobRepository,
+    /**
+     * The application scope. The photo is persisted the moment the crop is confirmed (Save batches only the
+     * name and status), so its write must outlive this screen: on [viewModelScope], a Back tapped before the
+     * encode and blob insert landed cancelled it and the photo was silently lost (issue #26).
+     */
+    private val appScope: CoroutineScope,
+    // The supporter badge's toggle (docs/SUPPORTER_BADGE.md §5): the holder's journal, the customer keys whose presence
+    // offers it, and the keys a held badge must verify under. Null in tests that don't exercise it and in a build without
+    // Knit Anywhere (`ANYWHERE_WIRED`), which hides the row.
+    private val badges: BadgeJournal? = null,
+    ticketKeys: TicketKeyJournal? = null,
+    pins: List<PinnedBadgeKey> = emptyList(),
+    clock: () -> Long = System::currentTimeMillis,
+    // Screens the name and status before they are saved (ADR 2026-11.y4pc); null in tests that don't exercise it.
+    private val names: ShownNames? = null,
 ) : ViewModel() {
     val nodeId = MutableStateFlow("")
 
@@ -38,6 +62,13 @@ class ProfileViewModel(
      * (and the profile broadcast stays "unset") until the user actually types one.
      */
     val alias = MutableStateFlow("")
+
+    /**
+     * The token that follows [alias] in this device's phrase. A label grows past the alias only on the
+     * *other* person's device — where an alias ground to match ours would be — so the owner must be able
+     * to read their continuation here, or they cannot answer "which one are you?".
+     */
+    val aliasMore = MutableStateFlow("")
 
     // Editable text is held locally and updated synchronously on each keystroke; nothing is persisted
     // until the user taps Save (see [save]). Binding the field directly to the DataStore flow would
@@ -64,34 +95,57 @@ class ProfileViewModel(
     private val _saved = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
     val saved = _saved.asSharedFlow()
 
+    // A one-shot signal that Save refused the name or the status, which stay in their fields, unsaved, for an edit.
+    private val _refused = MutableSharedFlow<ProfileRefusal>(extraBufferCapacity = 1)
+    val refused = _refused.asSharedFlow()
+
     /** Content hash of the current own avatar (keys the blob Coil renders), or null if none is set. */
     val avatarHash: StateFlow<String?> =
         settings.ownAvatarHash
             .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
 
     /**
-     * Whether on-device content moderation is enabled. A Switch can bind straight to the DataStore flow
-     * (unlike a TextField — see the editable-text note above), since toggling has no per-keystroke lag.
+     * The "open to chat" profile flag. A Switch can bind straight to the DataStore flow (unlike a
+     * TextField — see the editable-text note above), and it is persisted on toggle rather than on Save:
+     * a switch has no keystroke lag to absorb, and the write is what republishes the profile
+     * (`MeshManager.watchProfileChanges`) and arms the nearby cue.
      */
-    val contentFilteringEnabled: StateFlow<Boolean> =
-        settings.contentFilteringEnabled
-            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), true)
+    val openToChat: StateFlow<Boolean> =
+        settings.openToChat
+            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), false)
 
     /**
-     * Whether App Lock (biometric/device-credential gate on app entry) is enabled. See
-     * [org.lattice.security.AppLockManager].
+     * "Show my supporter badge" (C-5-1), or null while it is not offered: shown only while this phone holds a customer
+     * key or still holds a badge that verifies for it. [OwnBadgeRow.showing] is null when the switch is on and nothing
+     * held verifies — the lapsed line.
      */
-    val appLockEnabled: StateFlow<Boolean> =
-        settings.appLockEnabled
-            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), true)
+    val badgeRow: StateFlow<OwnBadgeRow?> =
+        if (badges == null) {
+            MutableStateFlow(null)
+        } else {
+            combine(badges.show, badges.held, ticketKeys?.keys ?: flowOf(emptyMap()), nodeId) { on, held, keys, me ->
+                if (me.isEmpty()) return@combine null
+                val nowS = clock() / MS_PER_S
+                val verified = held.firstNotNullOfOrNull { Badges.verify(it.wrapper, it.r, me, nowS, pins) }
+                // A free key earns no badge, so it offers none (C-7.6-37).
+                if (keys.values.none { !it.free } && verified == null) null else OwnBadgeRow(on = on, showing = verified?.b)
+            }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
+        }
+
+    fun setShowBadge(on: Boolean) {
+        val journal = badges ?: return
+        // On the app scope, like the photo: the write is what republishes the profile, and a Back must not cancel it.
+        appScope.launch { journal.setShow(on) }
+    }
 
     init {
         viewModelScope.launch {
             val id = identity.nodeId()
             nodeId.value = id
             alias.value = Alias.aliasFor(id)
-            val name = normalizeSingleLine(settings.displayName.first()).take(TextLimits.DISPLAY_NAME)
-            val status = normalizeSingleLine(settings.status.first()).take(TextLimits.STATUS)
+            aliasMore.value = Alias.tokens(id, OWNER_TOKENS).last()
+            val name = normalizeSingleLine(settings.displayName.first()).clampToUtf16(TextLimits.DISPLAY_NAME)
+            val status = normalizeSingleLine(settings.status.first()).clampToUtf16(TextLimits.STATUS)
             _displayName.value = name
             _status.value = status
             lastSavedName.value = name
@@ -102,11 +156,11 @@ class ProfileViewModel(
     fun setDisplayName(value: String) {
         // Hold exactly what's typed (capped) so a space *between* words isn't eaten mid-keystroke;
         // normalization + persistence happen in [save].
-        _displayName.value = value.take(TextLimits.DISPLAY_NAME)
+        _displayName.value = value.clampToUtf16(TextLimits.DISPLAY_NAME)
     }
 
     fun setStatus(value: String) {
-        _status.value = value.take(TextLimits.STATUS)
+        _status.value = value.clampToUtf16(TextLimits.STATUS)
     }
 
     /**
@@ -119,11 +173,29 @@ class ProfileViewModel(
         val status = normalizeSingleLine(_status.value)
         _displayName.value = name
         _status.value = status
+        // Screened before it is stored, like the photo (ADR 2026-11.y4pc): everyone in range sees both, strangers
+        // included. Not gated by Content filtering, which only decides what this phone shows of others.
+        refusal(name, status)?.let {
+            _refused.tryEmit(it)
+            return
+        }
         lastSavedName.value = name
         lastSavedStatus.value = status
         viewModelScope.launch {
             settings.setProfile(name, status)
             _saved.emit(Unit)
+        }
+    }
+
+    private fun refusal(
+        name: String,
+        status: String,
+    ): ProfileRefusal? {
+        val screen = names ?: return null
+        return when {
+            screen.flagged(name, NameScreen.Audience.PUBLIC) -> ProfileRefusal.NAME
+            screen.flagged(status, NameScreen.Audience.PUBLIC) -> ProfileRefusal.STATUS
+            else -> null
         }
     }
 
@@ -142,12 +214,8 @@ class ProfileViewModel(
         _status.value = normalizeSingleLine(_status.value)
     }
 
-    fun setContentFilteringEnabled(value: Boolean) {
-        viewModelScope.launch { settings.setContentFilteringEnabled(value) }
-    }
-
-    fun setAppLockEnabled(value: Boolean) {
-        viewModelScope.launch { settings.setAppLockEnabled(value) }
+    fun setOpenToChat(value: Boolean) {
+        viewModelScope.launch { settings.setOpenToChat(value) }
     }
 
     // The picked image awaiting crop. Held here (not in SavedStateHandle — a Bitmap is large and not
@@ -163,7 +231,15 @@ class ProfileViewModel(
         }
     }
 
-    /** Persists the cropped avatar. [scale]/[offset]/[diameter] come from the crop dialog's transform. */
+    // A one-shot signal that a photo change landed, so the screen can say so: nothing else on it moves (Save
+    // tracks only the name and status), and a greyed-out Save read as "the photo is not saved yet" (#26).
+    private val _photoChanged = MutableSharedFlow<PhotoChange>(extraBufferCapacity = 1)
+    val photoChanged = _photoChanged.asSharedFlow()
+
+    /**
+     * Persists the cropped avatar on [appScope]. [scale]/[offset]/[diameter] come from the crop dialog's
+     * transform. The hash and the republish stamp go down in one edit ([SettingsStore.setOwnAvatar]).
+     */
     fun confirmCrop(
         scale: Float,
         offset: Offset,
@@ -171,12 +247,17 @@ class ProfileViewModel(
     ) {
         val source = _cropTarget.value ?: return
         _cropTarget.value = null
-        viewModelScope.launch {
+        appScope.launch {
             val crop = computeAvatarCrop(source.width, source.height, diameter, scale, offset.x, offset.y)
             val oldHash = settings.ownAvatarHash.first()
-            val newHash = avatars.saveOwnAvatar(source, crop) ?: return@launch
-            settings.setOwnAvatarHash(newHash)
-            settings.setAvatarUpdatedAt(System.currentTimeMillis()) // triggers a profile re-broadcast
+            // Screened before it is stored (ADR 2026-10.9rh6): a refused picture leaves the old avatar in place.
+            val newHash =
+                avatars.saveOwnAvatar(source, crop) ?: run {
+                    _photoChanged.emit(PhotoChange.REFUSED)
+                    return@launch
+                }
+            settings.setOwnAvatar(newHash, System.currentTimeMillis()) // the stamp triggers a profile re-broadcast
+            _photoChanged.emit(PhotoChange.UPDATED)
             if (oldHash != newHash) blobs.deleteIfUnreferenced(oldHash)
         }
     }
@@ -186,24 +267,40 @@ class ProfileViewModel(
     }
 
     /**
-     * Clears the user's avatar photo: drops the stored hash (so [avatarHash] emits null and the screen
-     * falls back to the initial), stamps [SettingsStore.setAvatarUpdatedAt] to re-broadcast the now
-     * photo-less profile, and deletes the blob if nothing else references it. Also recovers a *dangling*
+     * Clears the user's avatar photo on [appScope]: drops the stored hash (so [avatarHash] emits null and the
+     * screen falls back to the initial) and stamps the republish time in the same edit, so the now photo-less
+     * profile is re-broadcast, then deletes the blob if nothing else references it. Also recovers a *dangling*
      * hash whose blob is already gone (deleteIfUnreferenced tolerates the missing blob). Note: peers treat
      * a null advertised hash as "unchanged", so this drops the photo locally and for newly-met peers, but
      * doesn't retroactively evict it from peers that already pinned it — matching existing avatar semantics.
      */
     fun clearAvatar() {
-        viewModelScope.launch {
+        appScope.launch {
             val oldHash = settings.ownAvatarHash.first() ?: return@launch
-            settings.clearOwnAvatarHash()
-            settings.setAvatarUpdatedAt(System.currentTimeMillis()) // triggers a profile re-broadcast
+            settings.setOwnAvatar(null, System.currentTimeMillis()) // the stamp triggers a profile re-broadcast
+            _photoChanged.emit(PhotoChange.REMOVED)
             blobs.deleteIfUnreferenced(oldHash)
         }
     }
 
     override fun onCleared() {
-        super.onCleared()
         _cropTarget.value = null
     }
 }
+
+/** What a landed photo write did, for the screen's confirmation. */
+enum class PhotoChange { UPDATED, REMOVED, REFUSED }
+
+/** Tokens of the owner's phrase the Profile screen reads: the alias plus the one continuation it shows. */
+private const val OWNER_TOKENS = 2
+
+/** The own-profile badge row: whether the switch is on, and the badge id showing now (null while on = lapsed). */
+data class OwnBadgeRow(
+    val on: Boolean,
+    val showing: String?,
+)
+
+private const val MS_PER_S = 1_000L
+
+/** What Save refused, so the screen can say which field to change. */
+enum class ProfileRefusal { NAME, STATUS }

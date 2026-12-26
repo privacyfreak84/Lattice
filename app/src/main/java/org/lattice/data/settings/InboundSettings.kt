@@ -1,6 +1,7 @@
 package org.lattice.data.settings
 
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.flowOf
 
 /**
  * The read/block slice of [SettingsStore] the inbound frame pipeline needs — the two block lists, the
@@ -18,8 +19,23 @@ interface InboundSettings {
     val ownAvatarHash: Flow<String?>
     val displayName: Flow<String>
 
+    /**
+     * The declared size above which a received attachment waits for a tap before its fetch may ride Bluetooth,
+     * null for never (ADR 2026-10.js2p, [SettingsStore.bluetoothDownloadLimit]).
+     */
+    val bluetoothDownloadLimitBytes: Flow<Long?>
+
     /** Conversation ids explicitly accepted out of the message-request queue (see [SettingsStore.acceptedConversations]). */
     val acceptedConversations: Flow<Set<String>>
+
+    /** Whether a typing cue this phone receives is shown at all ([SettingsStore.typingIndicatorsEnabled]). */
+    val typingIndicatorsEnabled: Flow<Boolean>
+
+    /**
+     * The chats the user muted, conversation id → when the mute ends ([ChatMutes.mutedUntil], ADR 2026-11.sp7k); an
+     * entry may be past. Defaults to none, for the rigs that never post a notification.
+     */
+    val chatMutedUntil: Flow<Map<String, Long>> get() = flowOf(emptyMap())
 
     /** Blocks [nodeId]; also records the peer's [deviceTag] (when known) so the block survives a key reset. */
     suspend fun block(

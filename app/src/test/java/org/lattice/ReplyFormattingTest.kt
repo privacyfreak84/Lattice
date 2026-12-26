@@ -3,9 +3,9 @@ package org.lattice
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Test
+import org.lattice.data.message.REPLY_SNIPPET_MAX
+import org.lattice.data.message.buildReplySnippet
 import org.lattice.mesh.protocol.ReplyRef
-import org.lattice.ui.chat.REPLY_SNIPPET_MAX
-import org.lattice.ui.chat.buildReplySnippet
 import org.lattice.ui.chat.quoteAuthorLabel
 
 /** Pure quote-formatting helpers (the viewer-relative author swap + the snippet snapshot rules). */

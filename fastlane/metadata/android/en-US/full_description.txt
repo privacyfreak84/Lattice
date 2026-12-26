@@ -1,50 +1,47 @@
-Knit is a messenger that works with no internet, no cell service, no accounts, and no servers. It connects directly to the phones around you over Wi-Fi Aware and Bluetooth to pass messages device to device.
+Knit is an end-to-end encrypted messenger that runs on the phones themselves, with no account to make and no server in the middle. Phones connect directly over Wi-Fi Aware and Bluetooth, and nearby phones pass each message along, so it can cross a crowd, a building or a campsite far beyond your own range.
 
-When you send a message, nearby phones receive it and relay it onward to the phones around them — so your words can hop across a crowd, a building, or a campsite, reaching people far past your own signal range. The more people using Knit nearby, the further messages travel.
+PRIVATE BY DEFAULT
+• A fresh install makes no network calls, so no server learns who you talk to, when, or from where. Anything that uses the internet stays off until you turn it on.
+• There's no account, phone number or email. You add people by QR code or by link.
+• Knit has no ads, analytics or tracking, and doesn't use Google Play Services.
+• A crash report stays on your phone until you read it and decide to send it.
 
-WHY KNIT
-• No internet or mobile data required
-• No account, phone number, or email to sign up
-• No central server — nothing to shut down, monitor, or leak
-• No ads, no tracking, no analytics, no Google Play Services
-• Free software — anyone can read exactly what the app does
+END-TO-END ENCRYPTED
+Direct messages and group chats are end-to-end encrypted with forward secrecy, and so are reactions and delivery and read receipts. Every phone and relay that carries a message sees only ciphertext. Keys are made on your phone and held in Android's hardware-backed keystore, and a safety number or QR scan confirms who you're talking to. Links between phones on current versions are encrypted as well, so a radio nearby can't read what passes between them.
+
+The public Nearby room is the one exception. It has no fixed set of recipients, so it isn't encrypted, and it never leaves the radio mesh.
+
+RELAYS YOU CHOOSE, OR RUN YOURSELF
+To reach a contact who is never in radio range, turn on Internet relays. Knit leaves a sealed copy on a relay, which hands it over when their phone next connects. Before anything is sent, a one-time consent sheet sets out the trade: a relay sees your IP address, when you send and roughly how much. It never sees your messages or photos, who you're talking to, or who else is in a group. Turn relays off and uploads stop at once, and sealed copies already on a relay expire within 48 hours.
+
+Use any relay, or run knit-spool (AGPL-3.0-or-later), the software behind Knit's own, and share it by invite link. Calls can go through a TURN server so the person you call never sees your IP address; the server itself sees both.
+
+OFF THE GRID
+• Messages wait on the phones carrying them until the person is back in range
+• Voice calls phone to phone, and one-to-one or group walkie-talkie calls that hop across the mesh
+• Big files go phone to phone over Wi-Fi
+• Install offline hands Knit to a nearby phone, no store or internet needed
+• Pair an optional Meshtastic or MeshCore LoRa radio and direct messages and the Nearby room reach kilometres instead of metres
 
 PERFECT FOR
-• Festivals, concerts, and crowded venues where signal dies
-• Travel, flights, ships, and remote areas off the grid
-• Camping, hiking, and the backcountry
-• Power outages and emergencies when networks go down
-• Anywhere you just want to reach the people right around you
+• Power cuts and emergencies when networks fail
+• The backcountry, ships, flights and travel abroad
+• Festivals and crowded venues where signal dies
 
-PRIVATE BY DESIGN
-Direct and group chats are end-to-end encrypted. Each message is sealed so only the people in the conversation can read it — even as it travels hop by hop through other phones, those relays only ever carry scrambled ciphertext. Your keys are generated on your device and protected by hardware-backed Android security. Confirm you're talking to the right person by comparing a safety number or scanning a QR code in person.
+FREE SOFTWARE, BUILT REPRODUCIBLY
+Knit is GPL-3.0-or-later. F-Droid builds it from source and compares the result byte for byte with the developer's signed APK before it ships that APK, so the app you install is the code at github.com/getknit/knit.
+
+ALSO IN KNIT
+• Quoted replies, emoji reactions, @-mentions, text formatting and edits
+• Photo albums, a photo editor, GIFs, stickers, videos, voice notes and any file
+• On-device translation, and English speech to text, after a one-time model download
+• Search, and an encrypted backup for a new phone
+• On-device content filtering, blurred sensitive images and one-tap blocking
+• Accent colors, Material You and pure black dark mode
 
 ABOUT THE PERMISSIONS
-Knit asks for nearby-devices (and, on Android 12 and older, location) because that is what Android requires to discover peers over Wi-Fi Aware and Bluetooth LE. It also declares the INTERNET permission — not to reach the network, but because Android classes the local socket Knit opens over a direct Wi-Fi Aware link as network access. Knit contacts no server, has no backend, and sends nothing off your device.
+Nearby devices (location before Android 13) lets Android find peers over Wi-Fi Aware and Bluetooth LE and reach a paired radio. Location itself is read only when you tap Send location. INTERNET is declared because Android counts the local Wi-Fi Aware socket as network access, and because relays, link previews and model downloads use it once you turn them on.
 
-FREE SOFTWARE
-Knit is released under the GNU General Public License v3 or later, and the full source code is public at github.com/getknit/knit. You don't have to take our word for how any of it works — you can read the code that runs on your phone, or build the whole app yourself.
+Knit is funded by its supporters: github.com/sponsors/getknit, ko-fi.com/knit. Liberapay.com/zaventh supports its developer alone.
 
-FEATURES
-• Public "Nearby" room to broadcast to everyone in range
-• Private 1:1 direct messages (end-to-end encrypted)
-• Multi-member group chats (end-to-end encrypted)
-• Quoted replies, emoji reactions, and @-mentions
-• Profiles with a display name, status, and avatar
-• Image sharing, including GIFs
-• Typing indicators and delivery indicators, and unread badges
-• Store-and-forward — messages wait and deliver when a recipient returns to range
-• Share the Knit app itself to a nearby phone, offline, with no app store needed
-
-SAFER SPACES
-On-device content filtering screens out abusive text and explicit images, running entirely offline with nothing sent to any server. Sensitive content you receive is blurred behind a tap to reveal, and any sender is one tap away from being blocked.
-
-BEAUTIFUL & MODERN
-A clean, modern messaging interface built with Material 3, including full dark mode.
-
-Knit is free, open source, and funded entirely by tips — no ads, no servers, no tracking. If it's useful to you, you can leave a one-off tip at ko-fi.com/zaventh or a recurring one at liberapay.com/zaventh.
-
-HOW IT WORKS
-Knit runs two radios at once — Wi-Fi Aware and Bluetooth Low Energy — to form an ad-hoc mesh network directly with other Knit users near you, so it keeps working even on phones that only support one of the two. It works best when allowed to run in the background so the mesh stays connected. Requires Android 10 or newer with Wi-Fi Aware and/or Bluetooth LE support.
-
-Note: Knit reaches people who are physically nearby, or within relay range of the crowd between you — it is not a replacement for internet messaging across cities. The public Nearby room is unencrypted by design, since it has no fixed set of recipients.
+Requires Android 10 or newer, and works best when allowed to run in the background.

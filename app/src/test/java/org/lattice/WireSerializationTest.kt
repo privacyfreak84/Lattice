@@ -1,24 +1,50 @@
 package org.lattice
 
+import kotlinx.serialization.ExperimentalSerializationApi
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.cbor.ByteString
+import kotlinx.serialization.cbor.CborLabel
+import kotlinx.serialization.descriptors.elementNames
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import org.lattice.mesh.crypto.MessageContent
+import org.lattice.mesh.crypto.MessageContentV2
+import org.lattice.mesh.crypto.b64
+import org.lattice.mesh.crypto.compactCbor
+import org.lattice.mesh.crypto.cryptoCbor
 import org.lattice.mesh.protocol.BlobReqContent
 import org.lattice.mesh.protocol.ChatContent
 import org.lattice.mesh.protocol.DEFAULT_TTL
 import org.lattice.mesh.protocol.EncEnvelope
 import org.lattice.mesh.protocol.FrameType
 import org.lattice.mesh.protocol.GroupInfo
+import org.lattice.mesh.protocol.GroupKeyPayload
 import org.lattice.mesh.protocol.GroupLeaveContent
+import org.lattice.mesh.protocol.GroupRatchetHeader
+import org.lattice.mesh.protocol.GroupRootPayload
+import org.lattice.mesh.protocol.GroupSeed
+import org.lattice.mesh.protocol.KeyReqContent
 import org.lattice.mesh.protocol.Mention
+import org.lattice.mesh.protocol.PqIdentity
+import org.lattice.mesh.protocol.PqInit
+import org.lattice.mesh.protocol.PqKeysContent
+import org.lattice.mesh.protocol.PqPrekey
+import org.lattice.mesh.protocol.PqWant
+import org.lattice.mesh.protocol.PrekeyInfo
 import org.lattice.mesh.protocol.ProfileContent
+import org.lattice.mesh.protocol.ProfilePayload
+import org.lattice.mesh.protocol.RatchetHeader
+import org.lattice.mesh.protocol.RatchetInit
 import org.lattice.mesh.protocol.ReactionContent
 import org.lattice.mesh.protocol.ReceiptContent
 import org.lattice.mesh.protocol.RelayEnvelope
 import org.lattice.mesh.protocol.ReplyRef
+import org.lattice.mesh.protocol.TestThumbs
 import org.lattice.mesh.protocol.TypingContent
 import org.lattice.mesh.protocol.WireCodec
 import org.lattice.mesh.protocol.WireEnvelope
@@ -160,6 +186,17 @@ class WireSerializationTest {
         assertNull(decoded.photoUpdatedAt)
     }
 
+    @Test
+    fun groupDepartedTombstonesRoundTrip() {
+        // Additive `departed` (docs/WIRE_COMPAT.md rule 1): carried so the founding roster
+        // (members ∪ departed) stays derivable after a departure; absent decodes as null.
+        val env = envelope(group = GroupInfo("g", members = listOf("a", "b"), createdBy = "a", departed = listOf("c")))
+        assertEquals(listOf("c"), WireCodec.decodeEnvelope(WireCodec.encodeEnvelope(env))!!.group?.departed)
+
+        val without = envelope(group = GroupInfo("g", members = listOf("a", "b"), createdBy = "a"))
+        assertNull(WireCodec.decodeEnvelope(WireCodec.encodeEnvelope(without))!!.group?.departed)
+    }
+
     // --- per-type content payload round-trips ---
 
     @Test
@@ -212,6 +249,353 @@ class WireSerializationTest {
     }
 
     @Test
+    fun ratchetV2EnvelopeRoundTripsWithRawBytes() {
+        val init = RatchetInit(eph = ByteArray(32) { 7 }, pkid = 4, at = 999L)
+        val content =
+            ChatContent(
+                enc =
+                    EncEnvelope(
+                        v = EncEnvelope.VERSION_RATCHET,
+                        nonce = byteArrayOf(1, 2, 3),
+                        ct = byteArrayOf(4, 5, 6, 7),
+                        keys = emptyList(),
+                        r = RatchetHeader(se = 3, ek = ByteArray(32) { 9 }, pe = 2, n = 17, init = init, flags = 0),
+                    ),
+            )
+        val decoded = WireCodec.decodePayload<ChatContent>(WireCodec.encodePayload(content))
+        val enc = requireNotNull(decoded?.enc)
+        assertEquals(EncEnvelope.VERSION_RATCHET, enc.v)
+        assertTrue(enc.keys.isEmpty())
+        val header = requireNotNull(enc.r)
+        assertEquals(3, header.se)
+        assertEquals(2, header.pe)
+        assertEquals(17, header.n)
+        assertArrayEquals(ByteArray(32) { 9 }, header.ek)
+        assertEquals(4, requireNotNull(header.init).pkid)
+        assertEquals(999L, requireNotNull(header.init).at)
+        assertArrayEquals(init.eph, requireNotNull(header.init).eph)
+    }
+
+    /** The [ProfileContent] shape as every build before the open-to-chat flag compiled it (the fields that matter here). */
+    @Serializable
+    private class ProfileContentPreFlagShape(
+        val name: String,
+        val status: String,
+        val version: Long? = null,
+    )
+
+    @Test
+    fun aPreFlagDecoderIgnoresOpenToChatAndAbsenceReadsFalse() {
+        val flagged = WireCodec.encodePayload(ProfileContent(name = "A", status = "", openToChat = true))
+        assertEquals("A", requireNotNull(WireCodec.decodePayload<ProfileContentPreFlagShape>(flagged)).name)
+        assertTrue(requireNotNull(WireCodec.decodePayload<ProfileContent>(flagged)).openToChat)
+        // Off is elided, so a profile that never set it is byte-identical to one that set it false — and an
+        // older peer's profile (no key at all) reads false.
+        val unflagged = WireCodec.encodePayload(ProfileContent(name = "A", status = ""))
+        assertArrayEquals(unflagged, WireCodec.encodePayload(ProfileContent(name = "A", status = "", openToChat = false)))
+        assertFalse(requireNotNull(WireCodec.decodePayload<ProfileContent>(unflagged)).openToChat)
+        // The sealed payload follows the same rule.
+        val sealedOn = WireCodec.encodePayload(ProfilePayload(name = "A", status = "", version = 5L, openToChat = true))
+        val sealedOff = WireCodec.encodePayload(ProfilePayload(name = "A", status = "", version = 5L))
+        assertTrue(requireNotNull(WireCodec.decodePayload<ProfilePayload>(sealedOn)).openToChat)
+        assertFalse(requireNotNull(WireCodec.decodePayload<ProfilePayload>(sealedOff)).openToChat)
+        assertEquals(sealedOff.size + "openToChat".length + 2, sealedOn.size)
+    }
+
+    /** The pre-ratchet [EncEnvelope] shape, exactly as a v1-era build compiled it. */
+    @Serializable
+    @OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
+    private class EncEnvelopeV1Shape(
+        val v: Int = 1,
+        @ByteString val nonce: ByteArray,
+        @ByteString val ct: ByteArray,
+        val keys: List<WrappedKey>,
+    )
+
+    @Test
+    fun aV1ShapedDecoderIgnoresTheRatchetHeader() {
+        // What an old build does with a v2 envelope: `ignoreUnknownKeys` drops `r`, the envelope still
+        // decodes, and the version gate (not a parse error) is what rejects it — so it keeps relaying.
+        val v2 =
+            WireCodec.encodePayload(
+                EncEnvelope(
+                    v = EncEnvelope.VERSION_RATCHET,
+                    nonce = byteArrayOf(1),
+                    ct = byteArrayOf(2),
+                    keys = emptyList(),
+                    r = RatchetHeader(se = 1, ek = ByteArray(32), pe = 0, n = 0, init = RatchetInit(ByteArray(32), 1, 1L)),
+                ),
+            )
+        val seenByOldBuild = WireCodec.decodePayload<EncEnvelopeV1Shape>(v2)
+        assertEquals(EncEnvelope.VERSION_RATCHET, seenByOldBuild?.v)
+        assertTrue(requireNotNull(seenByOldBuild).keys.isEmpty())
+    }
+
+    @Test
+    fun everyOlderDecoderShapeDecodesAV3Envelope() {
+        // ADR 059's executable reason for keeping `nonce` a required field and sending it EMPTY on v3: a
+        // build that cannot decode the envelope cannot carry it either (`canCarry` decodes the chat payload),
+        // so every fielded shape — the v1 one and the pre-`g` v2 one — must still decode the real v3 output
+        // and leave the version gate, not a parse error, to refuse it.
+        val v3 =
+            WireCodec.encodePayload(
+                EncEnvelope(
+                    v = EncEnvelope.VERSION_DM_V3,
+                    nonce = ByteArray(0),
+                    ct = byteArrayOf(2),
+                    keys = emptyList(),
+                    r = RatchetHeader(se = 1, ek = ByteArray(32), pe = 0, n = 0, init = RatchetInit(ByteArray(32), 1, 1L)),
+                ),
+            )
+        val v1Shape = requireNotNull(WireCodec.decodePayload<EncEnvelopeV1Shape>(v3))
+        assertEquals(EncEnvelope.VERSION_DM_V3, v1Shape.v)
+        assertEquals(0, v1Shape.nonce.size)
+        val v2Shape = requireNotNull(WireCodec.decodePayload<EncEnvelopeV2Shape>(v3))
+        assertEquals(EncEnvelope.VERSION_DM_V3, v2Shape.v)
+        assertNotNull(v2Shape.r)
+        // And the whole chat payload, as canCarry reads it.
+        assertNotNull(
+            WireCodec.decodePayload<ChatContent>(WireCodec.encodePayload(ChatContent(enc = WireCodec.decodePayload<EncEnvelope>(v3)!!))),
+        )
+        assertTrue("v3 sits inside this build's gate", EncEnvelope.VERSION_DM_V3 <= EncEnvelope.MAX_SUPPORTED_VERSION)
+    }
+
+    /** [RatchetInit] as every build before the post-quantum half compiled it (ADR 2026-11.d97g). */
+    @Serializable
+    @OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
+    private class RatchetInitPrePqShape(
+        @ByteString val eph: ByteArray,
+        val pkid: Int,
+        val at: Long,
+    )
+
+    private fun pqEnvelope(kct: ByteArray = ByteArray(1568) { (it % 251).toByte() }) =
+        EncEnvelope(
+            v = EncEnvelope.VERSION_DM_PQ,
+            nonce = ByteArray(0),
+            ct = byteArrayOf(2),
+            keys = emptyList(),
+            r =
+                RatchetHeader(
+                    se = 1,
+                    ek = ByteArray(32) { 3 },
+                    pe = 0,
+                    n = 0,
+                    init = RatchetInit(ByteArray(32) { 5 }, pkid = 2, at = 77L, pq = PqInit(kpkid = 9, kct = kct)),
+                    flags = RatchetHeader.FLAG_RESET,
+                ),
+        )
+
+    @Test
+    fun aClassicalInitIsTheBytesItAlwaysWasAndOlderReadersSkipThePqHalf() {
+        // The pqxdh contract §6: `pq` is declared last and absent on every v2 and v3 init, so a classical init encodes
+        // exactly as a build before it did, and the PQ half is invisible to an older reader.
+        val classical = RatchetInit(ByteArray(32) { 1 }, pkid = 4, at = 999L)
+        assertArrayEquals(
+            WireCodec.encodePayload(RatchetInitPrePqShape(ByteArray(32) { 1 }, pkid = 4, at = 999L)),
+            WireCodec.encodePayload(classical),
+        )
+        val withPq = RatchetInit(ByteArray(32) { 1 }, pkid = 4, at = 999L, pq = PqInit(kpkid = 3, kct = ByteArray(1568) { 6 }))
+        val old = requireNotNull(WireCodec.decodePayload<RatchetInitPrePqShape>(WireCodec.encodePayload(withPq)))
+        assertEquals(4, old.pkid)
+        assertEquals(999L, old.at)
+        val back = requireNotNull(requireNotNull(WireCodec.decodePayload<RatchetInit>(WireCodec.encodePayload(withPq))).pq)
+        assertEquals(3, back.kpkid)
+        assertArrayEquals(ByteArray(1568) { 6 }, back.kct)
+    }
+
+    @Test
+    fun everyOlderDecoderShapeDecodesAV4EnvelopeWithItsNonceAndKeysPresentAndEmpty() {
+        // WIRE_COMPAT rule 5, as v3 (above): every fielded shape must decode a v4 envelope so it still carries it, and
+        // the version gate, not a parse error, refuses it. `nonce` and `keys` are written empty, never left out.
+        val v4 = WireCodec.encodePayload(pqEnvelope())
+        val v1Shape = requireNotNull(WireCodec.decodePayload<EncEnvelopeV1Shape>(v4))
+        assertEquals(EncEnvelope.VERSION_DM_PQ, v1Shape.v)
+        assertEquals(0, v1Shape.nonce.size)
+        assertTrue(v1Shape.keys.isEmpty())
+        assertNotNull(requireNotNull(WireCodec.decodePayload<EncEnvelopeV2Shape>(v4)).r)
+        val enc = requireNotNull(WireCodec.decodePayload<EncEnvelope>(v4))
+        val header = requireNotNull(enc.r)
+        val pq = requireNotNull(header.init?.pq)
+        assertEquals(9, pq.kpkid)
+        assertArrayEquals(ByteArray(1568) { (it % 251).toByte() }, pq.kct)
+        assertEquals(RatchetHeader.FLAG_RESET, header.flags)
+        assertNotNull(WireCodec.decodePayload<ChatContent>(WireCodec.encodePayload(ChatContent(enc = enc))))
+    }
+
+    @Test
+    fun aProfileCarriesItsPqKeysVersionOnlyWhenSetAndAnOlderReaderSkipsIt() {
+        val plain = ProfileContent(name = "A", status = "", capabilities = 1L, version = 5L)
+        val withPq = plain.copy(pqv = 1_764_000_000_123L)
+        assertNull(requireNotNull(WireCodec.decodePayload<ProfileContent>(WireCodec.encodePayload(plain))).pqv)
+        assertEquals(1_764_000_000_123L, requireNotNull(WireCodec.decodePayload<ProfileContent>(WireCodec.encodePayload(withPq))).pqv)
+        assertEquals("A", requireNotNull(WireCodec.decodePayload<ProfileContentPreFlagShape>(WireCodec.encodePayload(withPq))).name)
+        val profileKeys = ProfileContent.serializer().descriptor.elementNames
+        assertEquals("pqv", profileKeys.last())
+    }
+
+    @Test
+    fun aPqKeysContentRoundTripsWithItsKeysInTheContractsOrder() {
+        val content =
+            PqKeysContent(
+                version = 1_764_000_000_000L,
+                kem = PqPrekey(id = 1, pub = ByteArray(1568) { 1 }, sig = ByteArray(64) { 2 }),
+                idk = PqIdentity(pub = ByteArray(2592) { 3 }, sig = ByteArray(4627) { 4 }),
+            )
+        val back = requireNotNull(WireCodec.decodePayload<PqKeysContent>(WireCodec.encodePayload(content)))
+        assertEquals(1_764_000_000_000L, back.version)
+        assertEquals(1, back.kem.id)
+        assertArrayEquals(ByteArray(1568) { 1 }, back.kem.pub)
+        assertArrayEquals(ByteArray(64) { 2 }, back.kem.sig)
+        assertArrayEquals(ByteArray(2592) { 3 }, back.idk.pub)
+        assertArrayEquals(ByteArray(4627) { 4 }, back.idk.sig)
+        // The CBOR map keys knit-ios writes, in this order (contract §4).
+        assertEquals(listOf("version", "kem", "idk"), keysOf(PqKeysContent.serializer().descriptor))
+        assertEquals(listOf("id", "pub", "sig"), keysOf(PqPrekey.serializer().descriptor))
+        assertEquals(listOf("pub", "sig"), keysOf(PqIdentity.serializer().descriptor))
+        assertEquals(listOf("kpkid", "kct"), keysOf(PqInit.serializer().descriptor))
+        assertFalse("pqkeys is never custodial", FrameType.isCustodial(FrameType.PQKEYS))
+        assertFalse("nor replayable", FrameType.isReplayable(FrameType.PQKEYS))
+    }
+
+    private fun keysOf(descriptor: kotlinx.serialization.descriptors.SerialDescriptor): List<String> = descriptor.elementNames.toList()
+
+    /** [KeyReqContent] as every build before the post-quantum ask compiled it. */
+    @Serializable
+    private class KeyReqContentPrePqShape(
+        val nodeIds: List<String>,
+    )
+
+    @Test
+    fun aKeyRequestWithoutPostQuantumWantsIsTheBytesItAlwaysWasAndThePqAskKeepsItsKeys() {
+        // The pqxdh contract §5: `pq` is declared after `nodeIds`, each want is `{n, v}`, and an ask without one encodes as
+        // every older build's does. knit-ios reads these keys.
+        assertArrayEquals(
+            WireCodec.encodePayload(KeyReqContentPrePqShape(listOf("a", "b"))),
+            WireCodec.encodePayload(KeyReqContent(listOf("a", "b"))),
+        )
+        assertEquals(listOf("nodeIds", "pq"), keysOf(KeyReqContent.serializer().descriptor))
+        assertEquals(listOf("n", "v"), keysOf(PqWant.serializer().descriptor))
+        val asked = KeyReqContent(emptyList(), pq = listOf(PqWant("p", 7L)))
+        val back = requireNotNull(WireCodec.decodePayload<KeyReqContent>(WireCodec.encodePayload(asked)))
+        assertEquals(listOf(PqWant("p", 7L)), back.pq)
+        assertTrue(requireNotNull(WireCodec.decodePayload<KeyReqContentPrePqShape>(WireCodec.encodePayload(asked))).nodeIds.isEmpty())
+        // A profile without `pqv` is byte for byte the shape before it.
+        assertArrayEquals(
+            WireCodec.encodePayload(ProfileContentPreFlagShape(name = "A", status = "", version = 5L)),
+            WireCodec.encodePayload(ProfileContent(name = "A", status = "", version = 5L)),
+        )
+    }
+
+    @Test
+    fun aFutureEnvelopeVersionStillDecodesForRelay() {
+        // The WIRE_COMPAT bump checklist's decode half: a higher version must never be a parse error
+        // (delivery drops it by the version gate; InboundPipelineTest covers the counting).
+        val future = EncEnvelope(v = EncEnvelope.MAX_SUPPORTED_VERSION + 1, nonce = byteArrayOf(1), ct = byteArrayOf(2), keys = emptyList())
+        val decoded = WireCodec.decodePayload<ChatContent>(WireCodec.encodePayload(ChatContent(enc = future)))
+        assertEquals(EncEnvelope.MAX_SUPPORTED_VERSION + 1, decoded?.enc?.v)
+    }
+
+    @Test
+    fun groupRatchetEnvelopeRoundTripsWithItsHeader() {
+        val content =
+            ChatContent(
+                enc =
+                    EncEnvelope(
+                        v = EncEnvelope.VERSION_RATCHET,
+                        nonce = byteArrayOf(1, 2, 3),
+                        ct = byteArrayOf(4, 5, 6, 7),
+                        keys = emptyList(),
+                        g = GroupRatchetHeader(se = 4, n = 129),
+                    ),
+            )
+        val enc = requireNotNull(WireCodec.decodePayload<ChatContent>(WireCodec.encodePayload(content))?.enc)
+        assertEquals(EncEnvelope.VERSION_RATCHET, enc.v)
+        assertTrue(enc.keys.isEmpty())
+        assertNull(enc.r)
+        assertEquals(4, requireNotNull(enc.g).se)
+        assertEquals(129, requireNotNull(enc.g).n)
+    }
+
+    /** An [EncEnvelope] decoder shape that predates `g` (an unreleased mid-branch build; also what pins
+     *  `ignoreUnknownKeys` for the field). */
+    @Serializable
+    @OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
+    private class EncEnvelopeV2Shape(
+        val v: Int = 1,
+        @ByteString val nonce: ByteArray,
+        @ByteString val ct: ByteArray,
+        val keys: List<WrappedKey>,
+        val r: RatchetHeader? = null,
+    )
+
+    @Test
+    fun aGShapelessDecoderIgnoresTheGroupHeader() {
+        // A decoder without the `g` field: `ignoreUnknownKeys` drops it and the envelope still
+        // decodes — the additive-field property every older shape relies on to keep relaying.
+        val groupForm =
+            WireCodec.encodePayload(
+                EncEnvelope(
+                    v = EncEnvelope.VERSION_RATCHET,
+                    nonce = byteArrayOf(1),
+                    ct = byteArrayOf(2),
+                    keys = emptyList(),
+                    g = GroupRatchetHeader(se = 1, n = 0),
+                ),
+            )
+        val seenWithoutG = WireCodec.decodePayload<EncEnvelopeV2Shape>(groupForm)
+        assertEquals(EncEnvelope.VERSION_RATCHET, seenWithoutG?.v)
+        assertTrue(requireNotNull(seenWithoutG).keys.isEmpty())
+        assertNull(seenWithoutG.r)
+    }
+
+    /** The pre-roster [GroupKeyPayload] shape, exactly as a build before work item #47 compiled it. */
+    @Serializable
+    private class GroupKeyPayloadPreRosterShape(
+        val groupId: String,
+        val keys: List<GroupSeed> = emptyList(),
+        val ackEpoch: Int? = null,
+        val gr: GroupRootPayload? = null,
+    )
+
+    @Test
+    fun aPreRosterShapedDecoderIgnoresTheSeedsFoundingRoster() {
+        // What an older receiver does with a roster-carrying seed: `ignoreUnknownKeys` drops `group`, the
+        // seeds and the root still decode, and the seed parks exactly as before — never a parse failure.
+        val withRoster =
+            WireCodec.encodePayload(
+                GroupKeyPayload(
+                    groupId = "g-1",
+                    keys = listOf(GroupSeed(epoch = 3, seed = ByteArray(32) { 7 }, mintedAt = 1234L)),
+                    gr = GroupRootPayload(root = ByteArray(32) { 9 }, version = 1, minter = "aa"),
+                    group = GroupInfo(id = "g-1", members = listOf("aa", "bb"), createdBy = "aa"),
+                ),
+            )
+        val seenByOldBuild = requireNotNull(WireCodec.decodePayload<GroupKeyPayloadPreRosterShape>(withRoster))
+        assertEquals("g-1", seenByOldBuild.groupId)
+        assertEquals(3, seenByOldBuild.keys.single().epoch)
+        assertEquals(1, seenByOldBuild.gr?.version)
+        // And the reverse: an older sender's roster-less seed decodes on this build with `group` null.
+        val withoutRoster = WireCodec.encodePayload(GroupKeyPayloadPreRosterShape(groupId = "g-1"))
+        assertNull(requireNotNull(WireCodec.decodePayload<GroupKeyPayload>(withoutRoster)).group)
+    }
+
+    @Test
+    fun profileContentPrekeySurvivesAndDecodesNullForOldFrames() {
+        val prekey = PrekeyInfo(id = 2, pub = ByteArray(32) { 5 }, sig = ByteArray(64) { 6 })
+        val decoded =
+            WireCodec.decodePayload<ProfileContent>(
+                WireCodec.encodePayload(ProfileContent(name = "Ann", status = "", prekey = prekey)),
+            )
+        assertEquals(2, decoded?.prekey?.id)
+        assertArrayEquals(prekey.pub, decoded?.prekey?.pub)
+        assertArrayEquals(prekey.sig, decoded?.prekey?.sig)
+
+        val old = WireCodec.decodePayload<ProfileContent>(WireCodec.encodePayload(ProfileContent(name = "Ann", status = "")))
+        assertNull(old?.prekey)
+    }
+
+    @Test
     fun profileContentRoundTrips() {
         val content =
             ProfileContent(
@@ -232,6 +616,84 @@ class WireSerializationTest {
         assertEquals(GroupLeaveContent("g"), WireCodec.decodePayload<GroupLeaveContent>(WireCodec.encodePayload(GroupLeaveContent("g"))))
         assertEquals(BlobReqContent("h"), WireCodec.decodePayload<BlobReqContent>(WireCodec.encodePayload(BlobReqContent("h"))))
     }
+
+    @Test
+    fun aFastOnlyBlobAskRoundTripsAndAPlainOneIsTheBytesItAlwaysWas() {
+        // ADR 2026-10.js2p: the flag is additive — absent unless set, so a plain ask is byte-identical to an older build's.
+        val fast = BlobReqContent("h", fastOnly = true)
+        assertEquals(fast, WireCodec.decodePayload<BlobReqContent>(WireCodec.encodePayload(fast)))
+        assertArrayEquals(WireCodec.encodePayload(OlderBlobReq("h")), WireCodec.encodePayload(BlobReqContent("h")))
+        assertNull(WireCodec.decodePayload<BlobReqContent>(WireCodec.encodePayload(OlderBlobReq("h")))?.fastOnly)
+        // An older reader skips the key it does not know, and serves as it always has.
+        assertEquals(OlderBlobReq("h"), WireCodec.decodePayload<OlderBlobReq>(WireCodec.encodePayload(fast)))
+    }
+
+    @Test
+    fun aPullBudgetAndDeadlineRoundTripAndAPlainAskIsTheBytesItAlwaysWas() {
+        // #195, ADR 2026-10.2drc: both fields additive — absent unless set; an older reader skips them.
+        val ask = BlobReqContent("h", offset = 4096, fastOnly = true, pull = 3, until = 1_800_000_000_000)
+        assertEquals(ask, WireCodec.decodePayload<BlobReqContent>(WireCodec.encodePayload(ask)))
+        assertArrayEquals(WireCodec.encodePayload(OlderBlobReq("h")), WireCodec.encodePayload(BlobReqContent("h")))
+        val older = WireCodec.decodePayload<BlobReqContent>(WireCodec.encodePayload(OlderBlobReq("h")))
+        assertNull("an older build's ask carries no budget: the receiver reads it as a fetch only", older?.pull)
+        assertNull(older?.until)
+        assertEquals(OlderBlobReq("h"), WireCodec.decodePayload<OlderBlobReq>(WireCodec.encodePayload(ask)))
+    }
+
+    /**
+     * ADR 2026-11.sv25: a picture's thumb is additive in all three layouts it rides. A build before it reads a thumbed DM's
+     * named and compact plaintext and a thumbed room post the way it always did — the attachment it names, the key skipped —
+     * so neither the message nor its relay depends on the reader knowing the field.
+     */
+    @OptIn(ExperimentalSerializationApi::class)
+    @Test
+    fun aBuildBeforeTheThumbReadsAThumbedPictureInEveryLayout() {
+        val hash = "ab".repeat(32)
+        val content =
+            MessageContent(
+                body = "look",
+                attachmentHash = hash,
+                attachmentMime = "image/jpeg",
+                attachmentKey = b64(ByteArray(32)),
+                thumb = TestThumbs.LARGEST,
+            )
+        val named = cryptoCbor.decodeFromByteArray(PreThumbContent.serializer(), content.encode())
+        assertEquals(PreThumbContent("look", hash, "image/jpeg"), named)
+        val compact = compactCbor.decodeFromByteArray(PreThumbWire.serializer(), checkNotNull(MessageContentV2.encodeOrNull(content)))
+        assertEquals("look", compact.body)
+        assertEquals("image/jpeg", compact.attachmentMime)
+        val post = ChatContent(body = "look", attachmentHash = hash, attachmentMime = "image/jpeg", thumb = TestThumbs.LARGEST)
+        assertEquals(PreThumbContent("look", hash, "image/jpeg"), WireCodec.decodePayload<PreThumbContent>(WireCodec.encodePayload(post)))
+        // And a post without one is the bytes a build before it wrote.
+        assertArrayEquals(
+            WireCodec.encodePayload(PreThumbContent("look", hash, "image/jpeg")),
+            WireCodec.encodePayload(post.copy(thumb = null)),
+        )
+    }
+
+    /** The named plaintext and the room post as a build before the thumb decoded them, up to the fields the test sets. */
+    @Serializable
+    private data class PreThumbContent(
+        val body: String,
+        val attachmentHash: String? = null,
+        val attachmentMime: String? = null,
+    )
+
+    /** The compact plaintext as a build before label 21 decoded it, up to the fields the test reads. */
+    @OptIn(ExperimentalSerializationApi::class)
+    @Serializable
+    private class PreThumbWire(
+        @CborLabel(1)
+        val body: String = "",
+        @CborLabel(4)
+        val attachmentMime: String? = null,
+    )
+
+    /** `BlobReqContent` as builds before ADR 2026-10.wtyc encoded it: the hash alone. */
+    @Serializable
+    private data class OlderBlobReq(
+        val hash: String,
+    )
 
     @Test
     fun reactionRetractContentSurvivesWithNullEmoji() {
@@ -260,8 +722,60 @@ class WireSerializationTest {
         assertTrue("group leaves are now custodied", envelope(type = FrameType.GROUP_LEAVE).isStorable())
         assertFalse("a point-to-point key request is never carried", envelope(type = FrameType.KEY_REQ).isStorable())
         assertFalse("a point-to-point blob request is never carried", envelope(type = FrameType.BLOB_REQ).isStorable())
+        assertFalse("a point-to-point key request is never carried", envelope(type = FrameType.KEY_REQ).isStorable())
+        assertFalse("a point-to-point blob request is never carried", envelope(type = FrameType.BLOB_REQ).isStorable())
         assertFalse("a best-effort typing cue is never carried", envelope(type = FrameType.TYPING).isStorable())
     }
+
+    @Test
+    fun `a profile carries its bound board's node and omits it while unbound`() {
+        // Nullable rather than defaulted: 0 is not a node number, and absence on a newer profile is how an
+        // unpaired or handed-on board is unsaid.
+        val bound = ProfileContent(name = "Ann", status = "", loraNode = 0xdeadbeefL)
+        assertEquals(bound, WireCodec.decodePayload<ProfileContent>(WireCodec.encodePayload(bound)))
+        val unbound = WireCodec.encodePayload(ProfileContent(name = "Ann", status = ""))
+        assertFalse("an unbound phone says nothing about a board", unbound.decodeToString().contains("loraNode"))
+        val sealed = ProfilePayload(name = "Ann", status = "", version = 1L, loraNode = 0xdeadbeefL)
+        assertEquals(sealed, WireCodec.decodePayload<ProfilePayload>(WireCodec.encodePayload(sealed)))
+    }
+
+    /**
+     * The MeshCore board's key (ADR 2026-11.gsqu, Stage 4) rides the sealed layout only: it round-trips on
+     * [ProfilePayload], a payload without it is the bytes it always was (so an older reader holds every other field), an
+     * older reader skips it, and [ProfileContent] has no such field at all — the cleartext frame floods and is custodied.
+     */
+    @OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
+    @Test
+    fun `a MeshCore key rides the sealed profile only and an older reader skips it`() {
+        val key = "11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo="
+        val sealed = ProfilePayload(name = "Ann", status = "", version = 1L, loraNode = 7L, meshcoreKey = key)
+        assertEquals(sealed, WireCodec.decodePayload<ProfilePayload>(WireCodec.encodePayload(sealed)))
+        assertArrayEquals(
+            "unclaimed, the bytes are the old ones",
+            WireCodec.encodePayload(OlderProfilePayload(name = "Ann", status = "", version = 1L, loraNode = 7L)),
+            WireCodec.encodePayload(sealed.copy(meshcoreKey = null)),
+        )
+        assertEquals(
+            OlderProfilePayload(name = "Ann", status = "", version = 1L, loraNode = 7L),
+            WireCodec.decodePayload<OlderProfilePayload>(WireCodec.encodePayload(sealed)),
+        )
+        // The named v2 plaintext carries it under its text key too, and the cleartext profile knows no such field.
+        val v2 = MessageContent(body = "", ctl = MessageContent.CTL_PROFILE, pr = sealed)
+        assertEquals(key, MessageContent.decode(v2.encode())?.pr?.meshcoreKey)
+        assertFalse("meshcoreKey" in ProfileContent.serializer().descriptor.elementNames)
+    }
+
+    /** `ProfilePayload` as builds before ADR 2026-11.gsqu's Stage 4 encoded it, up to the fields this test sets. */
+    @Serializable
+    private data class OlderProfilePayload(
+        val name: String,
+        val status: String,
+        val avatarHash: String? = null,
+        val version: Long = 0L,
+        val openToChat: Boolean = false,
+        val loraNode: Long? = null,
+        val loraKey: String? = null,
+    )
 
     // --- signature binding (the bytes the wrapper signature covers) ---
 

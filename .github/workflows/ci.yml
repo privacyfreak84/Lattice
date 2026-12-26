@@ -1,20 +1,18 @@
 name: CI
 
-# Public-mirror CI for github.com/getknit/knit. Mirrors the core jobs of the maintainer's internal
-# .gitlab-ci.yml (build -> test -> verify) so pull requests opened on the GitHub mirror get automated
-# checks. Builds here are UNSIGNED and never touch a signing key — cutting the signed release APK is
-# release.yml's job, triggered by a v* tag. Every run of build-test also uploads the assembled debug
-# APK as a workflow artifact (see the Upload debug APK step) so any push/PR has a sideloadable build
-# without waiting for a tagged release. detekt/ktlint are advisory
-# (continue-on-error), matching the GitLab pipeline's allow_failure posture; they are enforced locally
-# by the repo's Git hooks. The *.tflite moderation models are ordinary Git blobs (NOT LFS — see
-# .gitattributes and .agents/context/distribution.md), so a plain checkout is enough; the build's
-# checkModerationModels task hard-fails if one ever arrives as a pointer stub.
+# Lattice's CI. Knit's own ci.yml runs some twenty jobs and a set of issue bots that belong to its maintainer; a merge
+# from vendor/knit keeps this file (docs/UPSTREAM.md). Builds here are unsigned: the signed release is release.yml's.
+#
+# android-actions/setup-android gets an explicit `packages:` because its default asks for the obsolete `tools` package,
+# which Google stopped serving on 2026-09-15 (android-actions/setup-android#537). gradle/actions stays at v5, the last MIT
+# release. `cache-cleanup: never`, or the post-job cleanup deletes the .pom files the next run then fetches in one burst,
+# which Maven Central answers with 429.
 
 on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -23,53 +21,95 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
+# :app and its unit tests compile cold in one daemon, which peaks at 3.4 GB; the runner has 16 GB.
+env:
+  GRADLE_OPTS: "-Dorg.gradle.jvmargs='-Xmx4g -Dfile.encoding=UTF-8'"
+
 jobs:
   build-test:
     name: Build & unit tests
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-java@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: '21'
-      - uses: android-actions/setup-android@v3
-      - uses: gradle/actions/setup-gradle@v4
+      - uses: android-actions/setup-android@v4
+        with:
+          packages: platform-tools
+      - uses: gradle/actions/setup-gradle@v5
+        with:
+          cache-cleanup: never
+      # Lattice as it ships: every way out of the mesh off (ADR 2026-12.pg4d).
       - name: Assemble debug APK
         run: ./gradlew :app:assembleDebug --stacktrace --console=plain
       - name: Upload debug APK
-        # Deliberately not gated on the unit-test step below it -- assembleDebug already succeeded by
-        # this point, so the APK is real and worth having even if a later step in this job fails. This
-        # is the day-to-day sideload artifact; release.yml's signed/reproducible build is the separate,
-        # deliberate "cut a real release" path (tag-triggered), not something every push should produce.
-        uses: actions/upload-artifact@v4
+        # Not gated on the tests below: assembleDebug succeeded, so the APK is real.
+        uses: actions/upload-artifact@v7
         with:
           name: debug-apk
           path: app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
+      # Knit's suite tests the planes Lattice turns off, so it runs with them on.
       - name: JVM unit tests
-        run: ./gradlew :app:testDebugUnitTest --stacktrace --console=plain
+        run: ./gradlew :app:testDebugUnitTest $(cat scripts/upstream/test-flags.txt) --stacktrace --console=plain
       - name: Upload unit-test report
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: unit-test-report
           path: app/build/reports/tests/testDebugUnitTest/
           if-no-files-found: ignore
 
   verify:
-    name: detekt & ktlint (advisory)
+    name: detekt, ktlint & Android Lint (advisory)
     runs-on: ubuntu-latest
-    continue-on-error: true # advisory, mirroring .gitlab-ci.yml allow_failure; enforced locally by Git hooks
+    continue-on-error: true
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-java@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: '21'
-      - uses: android-actions/setup-android@v3
-      - uses: gradle/actions/setup-gradle@v4
-      - name: detekt
-        run: ./gradlew detekt --stacktrace --console=plain
+      - uses: android-actions/setup-android@v4
+        with:
+          packages: platform-tools
+      - uses: gradle/actions/setup-gradle@v5
+        with:
+          cache-cleanup: never
       - name: ktlint
         run: ./gradlew ktlintCheck --stacktrace --console=plain
+      - name: detekt
+        if: success() || failure()
+        run: ./gradlew detekt --continue --build-cache --stacktrace --console=plain
+      - name: Android Lint
+        if: success() || failure()
+        run: ./gradlew lint -Dorg.gradle.jvmargs="-Xmx6g -Dfile.encoding=UTF-8" --stacktrace --console=plain
+      # The log names only the first finding.
+      - name: Upload Android Lint report
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: android-lint-report
+          path: app/build/reports/lint-results-debug.*
+          if-no-files-found: ignore
+
+  scripts:
+    name: Docs, decisions & scripts
+    runs-on: ubuntu-latest
+    # No JDK, no Android SDK: standard-library Python over the tracked files.
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0 # doc-lint finds a retired symbol by the commit that removed it
+      - name: Decision index is in sync
+        run: python3 scripts/adr.py index --check
+      - name: Docs reference live code
+        run: python3 scripts/doc-lint.py
+      - name: Translations match the English
+        run: python3 scripts/translation-check.py
+      - name: Mesh-lab scenarios lint clean
+        run: python3 scripts/lab-lint.py
+      - name: Generated assets are in sync
+        run: python3 scripts/gen-emoji-catalog.py --check

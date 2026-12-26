@@ -25,4 +25,20 @@ interface BlobStore {
         mime: String,
         srcPath: String,
     ): File?
+
+    /**
+     * Whether [hash]'s bytes are in hand and on their way into the store right now: checked against the hash,
+     * screened, not yet held. A read of live state, like `MeshTransport.arrivingFiles` (ADR 2026-09.4tx5) — the
+     * screen runs before the insert (#109), so between a file's end on the link and [has] there can be a whole
+     * classification. The default is never.
+     */
+    fun storing(hash: String): Boolean = false
+
+    /**
+     * Which of [hashes] a `blobreq` would be served now, and each one's whole length: [fileFor]'s answer without
+     * materializing anything (ADR 2026-10.6e5t). A neighbour's `blobhave` asks this for up to 32 hashes, unsigned, so
+     * it must not read a blob's bytes or leave a plaintext copy behind; the default (for fakes) does exactly that.
+     */
+    suspend fun servable(hashes: List<String>): Map<String, Long> =
+        hashes.mapNotNull { hash -> fileFor(hash)?.let { hash to it.length() } }.toMap()
 }

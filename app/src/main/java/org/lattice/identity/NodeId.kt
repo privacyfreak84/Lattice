@@ -33,6 +33,9 @@ object NodeId {
     /** RFC4648 base32 alphabet, lowercased. */
     const val ALPHABET = "abcdefghijklmnopqrstuvwxyz234567"
 
+    /** Length of [shortForm] — 6 base32 chars, ~30 bits: enough to tell two peers apart by eye, never to address one. */
+    const val SHORT_LENGTH = 6
+
     /**
      * The self-certifying nodeId for the public-key [bundle] (its base64 [PublicKeyBundle.encoded]
      * form). Both sides of a conversation compute the same id from the same advertised bundle, and an
@@ -52,8 +55,26 @@ object NodeId {
     /** The 16 raw id bytes for the BLE advert (the base32 string decoded). Inverse of [fromBytes]. */
     fun toBytes(nodeId: String): ByteArray = base32Decode(nodeId)
 
+    /**
+     * [toBytes] for an id that may not be one of ours: null unless [nodeId] is exactly [LENGTH] chars of
+     * the lowercase alphabet whose decoding re-encodes to the same string (the base32 decoder discards the
+     * two padding bits of the last char, so a round trip — not a pattern — is what proves canonical form).
+     * The v3 compact plaintext carries node ids raw and falls back to text for anything this refuses.
+     */
+    fun toBytesOrNull(nodeId: String): ByteArray? {
+        if (nodeId.length != LENGTH) return null
+        val bytes = runCatching { base32Decode(nodeId) }.getOrNull() ?: return null
+        return bytes.takeIf { it.size == BYTES && base32Encode(it) == nodeId }
+    }
+
     /** The 26-char id string for [BYTES] raw advert bytes (the bytes base32-encoded). Inverse of [toBytes]. */
     fun fromBytes(id: ByteArray): String = base32Encode(id)
+
+    /**
+     * A short, human-quotable prefix of [nodeId] ([SHORT_LENGTH] chars). Display only — never an address or
+     * a trust input, and no longer part of a peer's label: `PeerLabels` grows the alias phrase instead.
+     */
+    fun shortForm(nodeId: String): String = nodeId.take(SHORT_LENGTH)
 
     /**
      * RFC4648 base32 (lowercase, unpadded). Only the low `bits` positions of the accumulator are ever
